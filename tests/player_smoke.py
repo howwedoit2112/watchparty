@@ -4,6 +4,11 @@ Usage: python player_smoke.py <auth_token> [session_id] [cdp_port]
 The server must be running with an existing session (create one with
 WATCHPARTY_DEV=1 -> POST /api/dev/session?title=...). Requires: websockets.
 
+When session_id is omitted the test DISCOVERS the live session from
+/api/sessions — a hardcoded ID goes stale the moment anyone re-runs /play (it
+replaces the previous session and the old one 4004s), which reads as a false
+failure. Pass it explicitly only to target a specific session.
+
 Checks:
   1. Player page loads; ws hello processed; subSel has options.
   2. Picking 'ext:0' turns on the sidecar .ass <track>; cues populate (247).
@@ -11,15 +16,33 @@ Checks:
   4. Native CC-menu flips are captured as the viewer's own choice.
   5. Party default (server sub_choice) stays 'off' -> per-viewer, not global.
 """
-import asyncio, json, subprocess, sys, time, urllib.request, shutil, os
+import asyncio, json, subprocess, sys, urllib.request, urllib.error, shutil
 
 import websockets
 
 TOK = sys.argv[1]
-SID = sys.argv[2] if len(sys.argv) > 2 else "f3f8cc98"
+SID = sys.argv[2] if len(sys.argv) > 2 else None      # None -> discover below
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9229   # NOT 9222 (Obscura owns it)
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 PROFILE = r"C:\Users\Derek\AppData\Local\hermes\cache\scratch\chrome_wp_test2"
+
+
+def discover_session(host="127.0.0.1:8090"):
+    """Return the most recently created live session id (or raise)."""
+    url = f"http://{host}/api/sessions?t={TOK}"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as f:
+            sessions = json.load(f)
+    except urllib.error.URLError as e:
+        raise SystemExit(f"cannot reach {url}: {e}") from e
+    if not sessions:
+        raise SystemExit("no live session found — run /play first (or WATCHPARTY_DEV=1 POST /api/dev/session)")
+    return sorted(sessions, key=lambda s: s.get("created", 0))[-1]["id"]
+
+
+if not SID:
+    SID = discover_session()
+    print(f"[discovered session] {SID}", flush=True)
 
 def log(k, v):
     print(f"[{k}] {json.dumps(v)[:600]}", flush=True)
@@ -87,37 +110,44 @@ async def main():
             log("sync_pill", await ev("document.getElementById('sync').textContent"))
             log("video_src", await ev("document.getElementById('video').currentSrc"))
 
-            # 2. pick the sidecar
-            log("pick", await ev("(() => { const s=document.getElementById('subSel'); s.value='ext:0'; s.dispatchEvent(new Event('change')); return 'dispatched'; })()"))
-            mode = cues = None
-            for _ in range(30):
-                await asyncio.sleep(1)
-                mode = await ev("(() => { const t=document.getElementById('video').textTracks[0]; return t ? t.mode : 'none'; })()")
-                cues = await ev("(() => { const t=document.getElementById('video').textTracks[0]; return t && t.cues ? t.cues.length : null; })()")
-                if mode == "showing" and cues:
-                    break
-            log("track_mode_after_pick", mode)
-            log("cue_count_loaded", cues)
-            log("first_cue_text", await ev("(() => { const t=document.getElementById('video').textTracks[0]; return t && t.cues && t.cues.length ? t.cues[0].text : null; })()"))
-            log("subSel_value", await ev("document.getElementById('subSel').value"))
+            # 2. pick the sidecar (skip with a clear note if this session has none)
+            has_ext = await ev("Array.from(document.getElementById('subSel').options).some(o => o.value === 'ext:0')")
+            if not has_ext:
+                log("skip_ext_pick", "session has no sidecar subtitle — ext:0 pick not applicable")
+            else:
+                log("pick", await ev("(() => { const s=document.getElementById('subSel'); s.value='ext:0'; s.dispatchEvent(new Event('change')); return 'dispatched'; })()"))
+                mode = cues = None
+                for _ in range(30):
+                    await asyncio.sleep(1)
+                    mode = await ev("(() => { const t=document.getElementById('video').textTracks[0]; return t ? t.mode : 'none'; })()")
+                    cues = await ev("(() => { const t=document.getElementById('video').textTracks[0]; return t && t.cues ? t.cues.length : null; })()")
+                    if mode == "showing" and cues:
+                        break
+                log("track_mode_after_pick", mode)
+                log("cue_count_loaded", cues)
+                log("first_cue_text", await ev("(() => { const t=document.getElementById('video').textTracks[0]; return t && t.cues && t.cues.length ? t.cues[0].text : null; })()"))
+                log("subSel_value", await ev("document.getElementById('subSel').value"))
 
-            # 3. broadcast re-apply must NOT clobber the pick
-            log("choice_after_broadcast_sim", await ev("(() => { applySubChoice(activeSubChoice()); return JSON.stringify(activeSubChoice()); })()"))
-            log("track_mode_after_broadcast", await ev("document.getElementById('video').textTracks[0].mode"))
+            # 3. broadcast re-apply must NOT clobber the pick (needs a track to check)
+            if has_ext:
+                log("choice_after_broadcast_sim", await ev("(() => { applySubChoice(activeSubChoice()); return JSON.stringify(activeSubChoice()); })()"))
+                log("track_mode_after_broadcast", await ev("document.getElementById('video').textTracks[0].mode"))
 
-            # 4. native CC menu off -> captured as viewer choice
-            await ev("document.getElementById('video').textTracks[0].mode = 'hidden'; 'ok'")
-            await asyncio.sleep(1.5)
-            log("native_cc_off", {"subSel": await ev("document.getElementById('subSel').value"),
-                                  "subTouched": await ev("subTouched")})
-            # back on via native menu
-            await ev("document.getElementById('video').textTracks[0].mode = 'showing'; 'ok'")
-            await asyncio.sleep(1.5)
-            log("native_cc_on", {"subSel": await ev("document.getElementById('subSel').value")})
+                # 4. native CC menu off -> captured as viewer choice
+                await ev("document.getElementById('video').textTracks[0].mode = 'hidden'; 'ok'")
+                await asyncio.sleep(1.5)
+                log("native_cc_off", {"subSel": await ev("document.getElementById('subSel').value"),
+                                      "subTouched": await ev("subTouched")})
+                # back on via native menu
+                await ev("document.getElementById('video').textTracks[0].mode = 'showing'; 'ok'")
+                await asyncio.sleep(1.5)
+                log("native_cc_on", {"subSel": await ev("document.getElementById('subSel').value")})
 
-            # 5. survives idle drift ticks (drift loop runs every 2s)
-            await asyncio.sleep(6)
-            log("track_mode_after_6s", await ev("document.getElementById('video').textTracks[0].mode"))
+                # 5. survives idle drift ticks (drift loop runs every 2s)
+                await asyncio.sleep(6)
+                log("track_mode_after_6s", await ev("document.getElementById('video').textTracks[0].mode"))
+            else:
+                log("skip_cc_checks", "no text track on this session — CC checks not applicable")
 
             # sanity: no uncaught errors
             log("err_box", await ev("document.getElementById('err').textContent"))
