@@ -46,7 +46,10 @@
   .trackNote { color:var(--warn); font-size:12px; }
   /* Chat */
   .chat-box { width:100%; margin-top:14px; background:var(--panel); border-radius:10px; border:1px solid #232a3a; overflow:hidden; display:flex; flex-direction:column; max-height:320px; }
-  .chat-header { padding:8px 14px; font-size:13px; font-weight:700; color:var(--dim); border-bottom:1px solid #232a3a; background:#111520; }
+  .chat-header { padding:8px 14px; font-size:13px; font-weight:700; color:var(--dim); border-bottom:1px solid #232a3a; background:#111520; display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .nick-label { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:600; text-transform:none; letter-spacing:0; }
+  .nick-label input { width:130px; background:#0b0d12; color:var(--text); border:1px solid #2a3346; border-radius:6px; padding:4px 9px; font-size:12px; outline:none; }
+  .nick-label input:focus { border-color:var(--accent); }
   .chat-messages { flex:1; overflow-y:auto; padding:10px 14px; display:flex; flex-direction:column; gap:6px; min-height:120px; max-height:240px; }
   .chat-msg { font-size:13px; line-height:1.45; word-break:break-word; }
   .chat-msg .who { font-weight:700; margin-right:6px; }
@@ -87,18 +90,8 @@
     <span class="count"><b id="clients">0</b> watching</span>
     <span id="bufferState" class="hint"></span>
   </div>
-  <div class="hint" id="modeHint">Loading…</div>
 
-  <!-- Chat -->
-  <div class="chat-box" id="chatBox">
-    <div class="chat-header">💬 Party Chat</div>
-    <div class="chat-messages" id="chatMessages"></div>
-    <form class="chat-input-row" id="chatForm">
-      <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200">
-      <button type="submit" class="btn ghost chat-send">Send</button>
-    </form>
-  </div>
-
+  <!-- Tracks live with the controls (above chat): audio is host-only, subs per-viewer -->
   <div class="tracks" id="tracksBar" style="display:none">
     <label for="audioSel">🔊 Audio</label>
     <select id="audioSel" disabled></select>
@@ -106,6 +99,24 @@
     <select id="subSel"></select>
     <span class="trackNote" id="trackNote"></span>
   </div>
+
+  <div class="hint" id="modeHint">Loading…</div>
+
+  <!-- Chat -->
+  <div class="chat-box" id="chatBox">
+    <div class="chat-header">
+      <span>💬 Party Chat</span>
+      <label class="nick-label" for="nickInput">Chatting as
+        <input type="text" id="nickInput" placeholder="Your name" maxlength="24" autocomplete="off">
+      </label>
+    </div>
+    <div class="chat-messages" id="chatMessages"></div>
+    <form class="chat-input-row" id="chatForm">
+      <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200">
+      <button type="submit" class="btn ghost chat-send">Send</button>
+    </form>
+  </div>
+
   <div id="err" class="err"></div>
 </div>
 
@@ -877,6 +888,16 @@ video.addEventListener('error', () => {
 const chatMessages = document.getElementById('chatMessages');
 const chatForm = document.getElementById('chatForm');
 const chatInput = document.getElementById('chatInput');
+const nickInput = document.getElementById('nickInput');
+
+// Viewer nickname: persisted locally so it survives reloads. localStorage does
+// the same job as a cookie here but never rides every HTTP request — the name
+// only travels with chat messages.
+const NICK_KEY = 'wp_nick';
+try { nickInput.value = localStorage.getItem(NICK_KEY) || ''; } catch(e){}
+nickInput.addEventListener('input', () => {
+  try { localStorage.setItem(NICK_KEY, nickInput.value.trim().slice(0, 24)); } catch(e){}
+});
 
 function timeStr(ts){
   const d = new Date(ts * 1000);
@@ -931,7 +952,8 @@ chatForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = chatInput.value.trim();
   if (!text || !ws || ws.readyState !== 1) return;
-  send({t:'chat', text});
+  const nickname = nickInput.value.trim();
+  send({t:'chat', text, nickname: nickname || undefined});
   chatInput.value = '';
   chatInput.focus();
 });

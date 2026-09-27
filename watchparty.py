@@ -1250,7 +1250,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 if text:
                     msg = {
                         "from": "host" if is_host else None,
-                        "nickname": data.get("nickname"),
+                        # sanitize: clients can send arbitrary payloads
+                        "nickname": (data.get("nickname") or "").strip()[:24] or None,
                         "client_id": str(uuid.uuid4())[:6],
                         "text": text,
                         "ts": time.time(),
