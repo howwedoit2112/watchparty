@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Watch Party</title>
+<style>
+  :root { --bg:#0b0d12; --panel:#141824; --accent:#5865F2; --ok:#3ba55d; --warn:#f0b232; --text:#e6e9f0; --dim:#8b93a7; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; }
+  .wrap { width:100%; max-width:1100px; padding:18px; }
+  header { display:flex; align-items:center; gap:14px; margin-bottom:14px; flex-wrap:wrap; }
+  .poster { width:56px; height:80px; object-fit:cover; border-radius:6px; box-shadow:0 4px 18px rgba(0,0,0,.5); }
+  .title { font-size:20px; font-weight:700; }
+  .sub { color:var(--dim); font-size:13px; }
+  .pill { padding:4px 12px; border-radius:999px; font-size:12px; font-weight:600; background:var(--panel); border:1px solid #232a3a; }
+  .pill.playing { color:var(--ok); border-color:var(--ok); }
+  .pill.paused { color:var(--warn); border-color:var(--warn); }
+  .pill.waiting { color:var(--dim); }
+  .sync { font-size:12px; color:var(--dim); }
+  .sync.ok { color:var(--ok); }
+  .sync.fix { color:var(--warn); }
+  .stage { position:relative; width:100%; background:#000; border-radius:10px; overflow:hidden; box-shadow:0 10px 40px rgba(0,0,0,.6); }
+  video { width:100%; display:block; background:#000; max-height:80vh; }
+  .overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; background:radial-gradient(circle at center, rgba(11,13,18,.55), rgba(11,13,18,.92)); text-align:center; padding:20px; }
+  .overlay.hidden { display:none; }
+  .overlay h2 { margin:0; font-size:26px; }
+  .overlay p { margin:0; color:var(--dim); max-width:520px; line-height:1.5; }
+  .btn { background:var(--accent); color:#fff; border:none; padding:14px 34px; font-size:17px; font-weight:700; border-radius:10px; cursor:pointer; transition:transform .08s, filter .15s; }
+  .btn:hover { filter:brightness(1.1); }
+  .btn:active { transform:scale(.97); }
+  .btn.ghost { background:transparent; border:1px solid #2a3346; color:var(--text); font-size:13px; padding:9px 18px; }
+  .bar { display:flex; align-items:center; gap:16px; margin-top:14px; flex-wrap:wrap; }
+  .bar .btn.ghost { background:var(--panel); }
+  .count { color:var(--dim); font-size:13px; }
+  .count b { color:var(--text); }
+  .err { color:#ff6b6b; font-size:14px; margin-top:10px; display:none; }
+  .hint { color:var(--dim); font-size:12px; margin-top:8px; }
+  .spinner { width:38px; height:38px; border:4px solid #2a3346; border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .tracks { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:10px; }
+  .tracks label { color:var(--dim); font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  .tracks select { background:var(--panel); color:var(--text); border:1px solid #2a3346; border-radius:8px; padding:7px 10px; font-size:13px; max-width:260px; }
+  .tracks select:disabled { opacity:.5; }
+  .tracks select.burn { border-color:var(--warn); color:var(--warn); }
+  .trackNote { color:var(--warn); font-size:12px; }
+  /* Chat */
+  .chat-box { width:100%; margin-top:14px; background:var(--panel); border-radius:10px; border:1px solid #232a3a; overflow:hidden; display:flex; flex-direction:column; max-height:320px; }
+  .chat-header { padding:8px 14px; font-size:13px; font-weight:700; color:var(--dim); border-bottom:1px solid #232a3a; background:#111520; }
+  .chat-messages { flex:1; overflow-y:auto; padding:10px 14px; display:flex; flex-direction:column; gap:6px; min-height:120px; max-height:240px; }
+  .chat-msg { font-size:13px; line-height:1.45; word-break:break-word; }
+  .chat-msg .who { font-weight:700; margin-right:6px; }
+  .chat-msg .when { color:var(--dim); font-size:11px; margin-left:8px; }
+  .chat-input-row { display:flex; gap:8px; padding:10px 14px; border-top:1px solid #232a3a; background:#111520; }
+  .chat-input-row input { flex:1; background:#0b0d12; color:var(--text); border:1px solid #2a3346; border-radius:8px; padding:9px 12px; font-size:14px; outline:none; }
+  .chat-input-row input:focus { border-color:var(--accent); }
+  .chat-send { min-width:70px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <img id="poster" class="poster" alt="" style="display:none">
+    <div>
+      <div class="title" id="title">Watch Party</div>
+      <div class="sub" id="meta">Loading…</div>
+    </div>
+    <span id="state" class="pill waiting">⏳ waiting</span>
+    <span id="sync" class="sync">sync: —</span>
+  </header>
+
+  <div class="stage" id="stage">
+    <video id="video" controls playsinline preload="auto"></video>
+    <div id="overlay" class="overlay">
+      <h2 id="ovTitle">🎬 Watch Party</h2>
+      <p id="ovMsg">Connecting to the watch party…</p>
+      <div id="spinner" class="spinner" style="display:none"></div>
+      <button id="joinBtn" class="btn" style="display:none">▶ Play together</button>
+    </div>
+  </div>
+
+  <div class="bar">
+    <button id="rwBtn" class="btn ghost">⏪ 10s</button>
+    <button id="ffBtn" class="btn ghost">30s ⏩</button>
+    <button id="fsBtn" class="btn ghost">⛶ Fullscreen</button>
+    <button id="resyncBtn" class="btn ghost">↻ Re-sync</button>
+    <span class="count"><b id="clients">0</b> watching</span>
+    <span id="bufferState" class="hint"></span>
+  </div>
+  <div class="hint" id="modeHint">Loading…</div>
+
+  <!-- Chat -->
+  <div class="chat-box" id="chatBox">
+    <div class="chat-header">💬 Party Chat</div>
+    <div class="chat-messages" id="chatMessages"></div>
+    <form class="chat-input-row" id="chatForm">
+      <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200">
+      <button type="submit" class="btn ghost chat-send">Send</button>
+    </form>
+  </div>
+
+  <div class="tracks" id="tracksBar" style="display:none">
+    <label for="audioSel">🔊 Audio</label>
+    <select id="audioSel" disabled></select>
+    <label for="subSel" id="subLabel">💬 Subtitles</label>
+    <select id="subSel"></select>
+    <span class="trackNote" id="trackNote"></span>
+  </div>
+  <div id="err" class="err"></div>
+</div>
+
+<script src="/static/hls.min.js"></script>
+<script>
+const params = new URLSearchParams(location.search);
+const sid = params.get('s');
+const tok = params.get('t');
+const hostTok = params.get('h');
+const authQ = ('?' + [tok ? `t=${encodeURIComponent(tok)}` : '', hostTok ? `h=${encodeURIComponent(hostTok)}` : ''].filter(Boolean).join('&'));
+
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const joinBtn = document.getElementById('joinBtn');
+const spinner = document.getElementById('spinner');
+const stateEl = document.getElementById('state');
+const syncEl = document.getElementById('sync');
+const clientsEl = document.getElementById('clients');
+const titleEl = document.getElementById('title');
+const metaEl = document.getElementById('meta');
+const posterEl = document.getElementById('poster');
+const ovTitle = document.getElementById('ovTitle');
+const ovMsg = document.getElementById('ovMsg');
+const errEl = document.getElementById('err');
+const bufferState = document.getElementById('bufferState');
+const stage = document.getElementById('stage');
+const trackNote = document.getElementById('trackNote');
+const subSel = document.getElementById('subSel');
+const subLabel = document.getElementById('subLabel');
+
+let ws = null, session = null, driftTimer = null, hls = null, frontierTimer = null;
+// Client wall-clock skew vs the SERVER's clock. All master-clock math
+// converts server timestamps (started_wall) into client time with this.
+// Without it, a device with a 10-30s wrong system clock sits permanently
+// 10-30s off from everyone else and Re-sync can't fix it (it re-sends the
+// same skewed position). Estimated via ping/pong round-trips.
+let clockSkew = 0;          // serverNow - clientNow (seconds)
+function clientToServerNow(){ return Date.now()/1000 + clockSkew; }
+let srcKey = null;          // currently loaded source key
+let base = 0;               // absolute media time corresponding to video.currentTime==0
+const THRESHOLD = 0.9;
+// ---- per-viewer subtitles ----------------------------------------------
+// Text subtitle tracks render CLIENT-SIDE (a <track> element), so each viewer
+// can pick their own language without touching anyone else — no slash
+// commands, no re-encode. The session's sub_choice is just the DEFAULT for
+// people who join; once a viewer picks, their choice survives all broadcasts.
+let subTouched = false;      // viewer used the picker -> stop following the default
+let subLastChoice = 'off';   // this viewer's own subtitle pick ('off' until they choose)
+let lastSetWant = null;      // <track> index last APPLIED by the app (divergence = native CC use)
+let ccCooldownUntil = 0;     // ignore CC observation right after a source rebuild
+let ccTimer = null;
+
+function fmt(s){ s=Math.max(0,Math.floor(s)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), ss=s%60;
+  return (h? h+':'+String(m).padStart(2,'0') : m)+':'+String(ss).padStart(2,'0'); }
+function showErr(m){ errEl.textContent = m; errEl.style.display='block'; }
+
+// While we're programmatically driving the video, local events must not
+// echo back to the server (that caused a feedback loop / playback resets).
+let applying = 0;
+let suppressUntil = 0;          // absolute clock: ignore local echoes until then
+function beginApply(){ applying++; suppressUntil = Date.now() + 900; }
+function endApply(){ setTimeout(()=>{ if(applying>0) applying--; }, 350); }
+function suppressed(){ return applying > 0 || Date.now() < suppressUntil; }
+
+function expectedAbsolute(s){
+  // started_wall is SERVER time; convert elapsed using the client's own
+  // clock and add the measured skew so every device computes the same value
+  return s.state === 'playing' ? s.offset + (clientToServerNow() - s.started_wall) : s.offset;
+}
+
+function setSource(sid_, stream, offset){
+  // stream is /api/stream/{sid} (direct) or /api/hls/{sid}/index.m3u8 (HLS)
+  const isHls = stream.includes('/hls/');
+  const key = isHls ? (stream + '|') : (stream + '|0');
+  if (srcKey === key) return false;
+  srcKey = key;
+  // Playlist segment 0 corresponds to media time hls_base (the encode origin).
+  // Using the resume offset here desyncs every mapping.
+  base = isHls ? ((session && session.hls_base) || 0) : 0;
+  destroyHls();
+  beginApply();
+  if (isHls) {
+    hls = new Hls({
+      enableWorker: true, lowLatencyMode: false, backBufferLength: 90,
+      // authoritative start position: with EVENT playlists hls.js can still
+      // drift to the live edge unless startPosition is explicit
+      startPosition: Math.max(0, (offset || 0) - base),
+      // manifest/segment retries: late joiners hitting an encode restart
+      // (playlist briefly absent -> 503) must retry patiently instead of
+      // failing fatal and leaving "sync: connecting" on screen forever
+      manifestLoadPolicy: {
+        default: { maxTimeToFirstByteMs: 8000, maxLoadTimeMs: 20000,
+                   timeoutRetry: { maxNumRetry: 4, retryDelayMs: 0, maxRetryDelayMs: 0 },
+                   errorRetry: { maxNumRetry: 10, retryDelayMs: 1000, maxRetryDelayMs: 8000 } },
+      },
+      fragmentLoadPolicy: {
+        default: { maxTimeToFirstByteMs: 20000, maxLoadTimeMs: 60000,
+                   timeoutRetry: { maxNumRetry: 6, retryDelayMs: 0, maxRetryDelayMs: 0 },
+                   errorRetry: { maxNumRetry: 8, retryDelayMs: 1000, maxRetryDelayMs: 8000 } },
+      },
+      // hls.js does NOT propagate the playlist's query params to segment
+      // requests — attach the auth token to every request explicitly.
+      xhrSetup: (xhr, url) => {
+        if (tok && !url.includes('t=')) {
+          xhr.open('GET', url + (url.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(tok), true);
+        }
+      },
+    });
+    hls.loadSource(stream + (tok ? '?t=' + encodeURIComponent(tok) : ''));
+    hls.attachMedia(video);
+    // growing playlist (no ENDLIST yet) is treated as LIVE by hls.js, which
+    // starts at the live edge — pin the start to our target position instead
+    const startTarget = Math.max(0, (offset || 0) - base);
+    hls.on(Hls.Events.MEDIA_ATTACHED, () => hls.startLoad(startTarget));
+    hls.on(Hls.Events.ERROR, (evt, data) => {
+      if (data.fatal) {
+        console.error('hls fatal:', data.type, data.details);
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad(Math.max(0, video.currentTime || 0));
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
+        else showErr('Video encoder error. Try Re-sync, or ask Hermes to check ffmpeg logs.');
+      }
+    });
+  } else {
+    const q = [];
+    if (tok) q.push('t=' + encodeURIComponent(tok));
+    video.src = stream + (q.length ? '?' + q.join('&') : '');
+  }
+  // rebuild subtitle tracks (track elements are wiped when src changes).
+  // Which track is ACTIVE is decided in applySubChoice() — not hardcoded here,
+  // so the host's chosen language survives a re-encode.
+  ccCooldownUntil = Date.now() + 1500;   // rebuild churn is not a viewer pick
+  renderSubTracks(sid_);
+  video.load();
+  endApply();
+  return true;
+}
+
+function renderSubTracks(sid_){
+  // Drop stale <track> elements (they'd point at the previous source)
+  [...video.querySelectorAll('track')].forEach(t => t.remove());
+  if (!session || !session.tracks) return;
+  const st = session.tracks.subs || [];
+  st.forEach((tr, ord) => {
+    if (!tr.is_text) return;                 // image subs burn in server-side
+    const el = document.createElement('track');
+    el.kind = 'subtitles';
+    el.label = tr.label || ('Track ' + (ord+1));
+    el.srclang = (tr.lang || 'und').slice(0,3);
+    el.dataset.ord = ord;
+    el.src = `/api/subvtt/${sid_}/0?stream=${tr.index}${authQ ? authQ.replace('?','&') : ''}`;
+    video.appendChild(el);
+  });
+  // sidecar files next to the media (.ass/.ssa/.srt/.vtt — all converted to
+  // WebVTT server-side; .ass is the common anime-release format)
+  (session.subs || []).forEach((p, i) => {
+    const name = String(p).split(/[\\/]/).pop();
+    const el = document.createElement('track');
+    el.kind = 'subtitles';
+    el.label = subFileName(p, i);
+    el.srclang = ((name.match(/\.([a-z]{2,3})\.(ass|ssa|srt|vtt)$/i) || [])[1] || 'und').slice(0,3);
+    el.dataset.ext = i;
+    el.src = `/api/subvtt/${sid_}/${i}${authQ}`;
+    video.appendChild(el);
+  });
+}
+
+// ---- subtitle choice plumbing (per-viewer) ------------------------------
+function subFileName(p, i){
+  const name = String(p).split(/[\\/]/).pop();
+  const m = name.match(/\.([a-z]{2,3})\.(ass|ssa|srt|vtt)$/i);
+  return m ? m[1].toUpperCase() : ('File ' + (i+1));
+}
+function subChoiceKey(choice){
+  if (!choice || choice === 'off') return 'off';
+  if (choice.kind === 'text') return 'text:' + choice.ord;
+  if (choice.kind === 'ext') return 'ext:' + choice.idx;
+  if (choice.kind === 'burn') return 'burn:' + choice.ord;
+  return 'off';
+}
+function subOptions(s){
+  if (!s || !s.tracks) return [{key:'off', label:'Off'}];
+  const opts = [{key:'off', label:'Off'}];
+  (s.tracks.subs || []).forEach((tr, ord) => {
+    if (!tr.is_text) return;               // image subs are server-burned only
+    opts.push({key:'text:' + ord, label: tr.label || ('Track ' + (ord+1))});
+  });
+  (s.subs || []).forEach((p, i) => {
+    opts.push({key:'ext:' + i, label: 'File: ' + subFileName(p, i)});
+  });
+  // a burn-in default can't be toggled client-side: show it disabled so the
+  // picker explains why subtitles are visible even with "Off" selected
+  const cur = s.tracks.sub_choice;
+  if (cur && cur.kind === 'burn' && cur.ord < (s.tracks.subs || []).length) {
+    opts.push({key:'burn:' + cur.ord, disabled: true,
+               label: ((s.tracks.subs[cur.ord] || {}).label || 'Subs') + ' (burned in — always on)'});
+  }
+  return opts;
+}
+function trackIndexToChoice(want){
+  // inverse of the want-mapping below: <track> index -> protocol choice
+  if (!session || want < 0) return 'off';
+  const st = (session.tracks && session.tracks.subs) || [];
+  let n = 0;
+  for (let i = 0; i < st.length; i++) {
+    if (!st[i].is_text) continue;
+    if (n === want) return {kind:'text', ord:i};
+    n++;
+  }
+  const extIdx = want - n;
+  if (extIdx >= 0 && extIdx < (session.subs || []).length) return {kind:'ext', idx: extIdx};
+  return 'off';
+}
+function subChoiceValid(c){
+  if (!c || c === 'off') return true;
+  if (!session) return false;
+  if (c.kind === 'text') return !!(session.tracks && session.tracks.subs &&
+      c.ord >= 0 && c.ord < session.tracks.subs.length && session.tracks.subs[c.ord].is_text);
+  if (c.kind === 'ext') return c.idx >= 0 && c.idx < (session.subs || []).length;
+  return true;   // burn: nothing to validate client-side
+}
+function activeSubChoice(){
+  // viewer's own pick sticks; otherwise follow the session default (join default)
+  if (subTouched && subChoiceValid(subLastChoice)) return subLastChoice;
+  return (session && session.tracks && session.tracks.sub_choice) || 'off';
+}
+function syncSubSelect(choice){
+  const key = subChoiceKey(choice);
+  const has = Array.from(subSel.options).some(o => o.value === key);
+  subSel.value = has ? key : 'off';
+}
+function noteFor(choice){
+  const sessBurn = !!(session && session.tracks && session.tracks.sub_choice &&
+                      session.tracks.sub_choice.kind === 'burn');
+  if (choice && choice.kind === 'burn') {
+    trackNote.textContent = 'Burned into this stream (can’t be turned off individually).';
+  } else if (sessBurn) {
+    trackNote.textContent = 'This stream has burned-in subtitles (always visible).';
+  } else {
+    trackNote.textContent = '';
+  }
+}
+function renderSubSelect(s){
+  const opts = subOptions(s);
+  const key = opts.map(o => o.key + '|' + o.label).join(';');
+  if (subSel.dataset.key !== key) {
+    subSel.dataset.key = key;
+    subSel.innerHTML = '';
+    opts.forEach(o => {
+      const el = document.createElement('option');
+      el.value = o.key;
+      el.textContent = o.label;
+      if (o.disabled) el.disabled = true;
+      subSel.appendChild(el);
+    });
+  }
+  subSel.disabled = opts.length <= 1;
+  subLabel.title = 'Per-viewer — pick your own subtitles; everyone can choose independently.';
+}
+
+function applySubChoice(choice){
+  // choice: "off" | {kind:'text',ord:n} | {kind:'burn',ord:n} | {kind:'ext',idx:n}
+  if (!session) return;
+  const tracks = video.textTracks;
+  const st = (session.tracks && session.tracks.subs) || [];
+  let want = -1;
+  if (choice && choice.kind === 'text') {
+    // map subs[] ordinal -> ordinal among only the TEXT tracks we rendered
+    let n = -1;
+    for (let i = 0; i <= choice.ord && i < st.length; i++) if (st[i].is_text) n++;
+    want = n;
+  } else if (choice && choice.kind === 'ext') {
+    // sidecar files are appended AFTER the embedded text tracks
+    let textCount = 0;
+    for (let i = 0; i < st.length; i++) if (st[i].is_text) textCount++;
+    want = textCount + choice.idx;
+  }
+  for (let i = 0; i < tracks.length; i++) {
+    tracks[i].mode = (i === want) ? 'showing' : 'hidden';
+  }
+  lastSetWant = want;    // divergence from this = the viewer used the native menu
+  syncSubSelect(choice);
+  noteFor(choice);
+}
+
+// Capture a native CC-menu flip as THIS viewer's subtitle choice.
+// Robust by observation, not by timing: whatever we last applied is
+// `lastSetWant`; if the showing track differs, the viewer changed it (the
+// mode-change events we cause ourselves never diverge). A timed suppress
+// window is not used — it swallowed real picks made right after an apply.
+function captureNativeCC(){
+  if (!session) return false;
+  if (Date.now() < ccCooldownUntil) return false;   // mid-rebuild churn isn't a pick
+  const tracks = video.textTracks;
+  let want = -1;
+  for (let i = 0; i < tracks.length; i++) {
+    if (tracks[i].mode === 'showing') { want = i; break; }
+  }
+  if (want === lastSetWant) return false;           // no divergence: not a viewer action
+  const choice = trackIndexToChoice(want);
+  subTouched = true;
+  subLastChoice = choice;
+  lastSetWant = want;
+  syncSubSelect(choice);
+  noteFor(choice);
+  return true;
+}
+
+function destroyHls(){
+  if (hls) { try { hls.destroy(); } catch(e){} hls = null; }
+}
+
+// Delivery modes that stream through the server's HLS pipeline (everything
+// except direct range-streaming of a browser-native file).
+function useHlsStream(s){
+  return !!s && s.delivery !== 'direct';
+}
+
+// The encode always runs from the session origin (base) and covers the whole
+// file, so a position AHEAD of the encoded frontier simply means "wait for the
+// encoder" — it is NOT a reason to ask the server to seek. Asking anyway made
+// the client re-request on every broadcast, which restarted the encode forever
+// and left playback stuck at 0. Only a target BEFORE the origin needs a reload.
+function needsTranscodeReload(expectedAbs){
+  if (!session || session.delivery === 'direct') return false;
+  return expectedAbs < base - 1;
+}
+
+function overlayFor(state, msg){
+  if (state === 'waiting') {
+    overlay.classList.remove('hidden');
+    spinner.style.display='none';
+    joinBtn.style.display='inline-block';
+    joinBtn.textContent = amHost ? '▶ Start the show' : '▶ Join the show';
+    ovMsg.textContent = msg || (amHost
+      ? 'You are the host — hit Play to start for everyone.'
+      : 'Waiting for the host to start. Click to arm your player (sound needs a click).');
+  } else if (video.paused) {
+    overlay.classList.remove('hidden');
+    spinner.style.display='none';
+    joinBtn.style.display='inline-block';
+    joinBtn.textContent = amHost ? '▶ Resume for everyone' : '▶ Resume (follows host)';
+    ovMsg.textContent = msg || (amHost
+      ? 'Paused. Hit resume and everyone continues with you.'
+      : 'Paused by the host. Click to resume in sync (sound needs a click).');
+  } else {
+    overlay.classList.add('hidden');
+  }
+}
+
+function renderTrackUI(s){
+  const t = s.tracks;
+  const bar = document.getElementById('tracksBar');
+  const audioSel = document.getElementById('audioSel');
+  if (!t || (!t.audio.length && !t.subs.length && !(s.subs||[]).length)) {
+    bar.style.display = 'none';
+    return;
+  }
+  bar.style.display = 'flex';
+
+  // ---- audio ----
+  const curAudio = t.audio_track || 0;
+  const aKey = t.audio.map(x => x.index).join(',') + '|' + curAudio;
+  if (audioSel.dataset.key !== aKey) {
+    audioSel.dataset.key = aKey;
+    audioSel.innerHTML = '';
+    t.audio.forEach((tr, i) => {
+      const o = document.createElement('option');
+      o.value = i;
+      o.textContent = (tr.label || ('Track ' + (i+1))) +
+                      (tr.codec ? ` · ${tr.codec}${tr.channels ? ' ' + tr.channels + 'ch' : ''}` : '');
+      if (i === curAudio) o.selected = true;
+      audioSel.appendChild(o);
+    });
+  }
+  audioSel.disabled = !amHost || t.audio.length < 2;
+
+  // Per-viewer subtitle picker (baked into the app — no slash commands).
+  // The server's sub_choice is only the DEFAULT for new joiners; a viewer who
+  // picks for themselves keeps their choice across every broadcast.
+  renderSubSelect(s);
+  applySubChoice(activeSubChoice());
+
+  // Native CC button integration: the built-in captions menu flips a
+  // textTrack's mode. captureNativeCC() detects that by divergence from what
+  // the app last applied, so the drift/broadcast cycle can neither miss nor
+  // misread the viewer's own pick. (Listener persists for the page's life.)
+  if (!video._ccHooked) {
+    video._ccHooked = true;
+    video.textTracks.addEventListener('change', captureNativeCC);
+    ccTimer = setInterval(captureNativeCC, 1000);
+  }
+}
+
+function onTrackChange(msg){
+  send({t:'track', ...msg});
+}
+
+document.getElementById('audioSel').onchange = (e) => {
+  onTrackChange({audio_track: parseInt(e.target.value, 10)});
+};
+
+// Per-viewer subtitle picker: applies LOCALLY only. Text tracks are a pure
+// client-side overlay, so every viewer chooses their own subtitles without
+// affecting the party (no re-encode, no host permission needed).
+subSel.onchange = (e) => {
+  const v = e.target.value;
+  let choice = 'off';
+  if (v.startsWith('text:')) choice = {kind:'text', ord: parseInt(v.slice(5), 10)};
+  else if (v.startsWith('ext:')) choice = {kind:'ext', idx: parseInt(v.slice(4), 10)};
+  else if (v.startsWith('burn:')) choice = {kind:'burn', ord: parseInt(v.slice(5), 10)};
+  subTouched = true;
+  subLastChoice = choice;
+  applySubChoice(choice);
+};
+
+function applyState(s, force){
+  // keep the global session in sync (drift loop + button handlers read it)
+  session.state = s.state;
+  session.offset = s.offset;
+  session.hls_base = s.hls_base !== undefined ? s.hls_base : session.hls_base;
+  if (s.started_wall !== undefined) { session.started_wall = s.started_wall; }
+  stateEl.className = 'pill ' + s.state;
+  stateEl.textContent = s.state==='playing' ? '▶ playing' : s.state==='paused' ? '⏸ paused' : s.state==='ended' ? '🏁 ended' : '⏳ waiting';
+
+  if (s.state === 'ended') {
+    overlay.classList.remove('hidden');
+    spinner.style.display='none';
+    joinBtn.style.display='none';
+    ovTitle.textContent = '🏁 Watch party ended';
+    ovMsg.textContent = 'This session was closed.';
+    syncEl.textContent = 'sync: ended'; syncEl.className = 'sync';
+    try { video.pause(); } catch(e){}
+    return;
+  }
+  ovTitle.textContent = '🎬 ' + (session.title || titleEl.textContent);
+  // sync indicator is state-aware (was blank outside of active playback)
+  if (s.state === 'waiting') { syncEl.textContent = 'sync: waiting for host'; syncEl.className = 'sync'; }
+  else if (s.state === 'paused') { syncEl.textContent = 'sync: paused together'; syncEl.className = 'sync ok'; }
+
+  const wasKey = srcKey;
+  const jumped = force || (session && Math.abs(s.offset - (session.lastKnownOffset ?? s.offset)) > 3);
+  session.lastKnownOffset = s.offset;
+  // server re-encoded from a different origin -> fresh playlist needed
+  const reencoded = s.hls_base !== undefined && session.hls_base !== undefined &&
+                    Math.abs(s.hls_base - (session.appliedBase ?? -1)) > 0.5;
+  if (reencoded) session.appliedBase = s.hls_base;
+  // A track change rebuilds the encode too: the new playlist starts at a new
+  // hls_base, and hls.js must re-anchor or it plays segment-relative garbage.
+  const trkChanged = s.tracks !== undefined &&
+                     (s.track_gen !== undefined ? s.track_gen !== session.track_gen : false);
+  if (s.tracks !== undefined) session.tracks = s.tracks;
+  if (s.track_gen !== undefined) session.track_gen = s.track_gen;
+  if (s.encoded_end !== undefined) session.encoded_end = s.encoded_end;
+  const useHls = s.delivery !== 'direct';
+  if (trkChanged) {
+    // server-side streams changed (audio/index/burned subs) -> full reload.
+    // Hold off auto-seek while the server re-encodes from the ORIGIN: seeking
+    // now would restart the encoder at our position and move the timeline
+    // origin again (that is what made the clock read 0:00).
+    srcKey = null;
+    // Max hold; in practice the drift loop releases it as soon as the rebuilt
+    // encode catches up to our position.
+    session.trkHoldUntil = Date.now() + 180000;
+    session.trkTarget = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
+    // CRITICAL: the reload/hls.js seek churn fires local `seeked` events that
+    // would be broadcast as HOST seeks and overwrite the shared position (a
+    // track switch once reset the party clock to ~4s). gestureMuted is a hard
+    // mute; it is cleared when the drift loop's hold releases.
+    session.gestureMuted = true;
+  }
+  if (useHls && (force || jumped || reencoded || trkChanged || !srcKey)) {
+    // resume at the LIVE position, not the stale play/seek anchor
+    const resumeAt = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
+    setSource(s.id, s.stream, resumeAt);
+  } else if (!srcKey) {
+    setSource(s.id, s.stream, 0);
+  }
+  // subtitles: per-viewer choice (own pick, else the session default)
+  applySubChoice(activeSubChoice());
+  renderTrackUI(s);
+
+  if (s.state === 'waiting') {
+    overlayFor('waiting', `Paused at ${fmt(s.offset)} — hit Play to resume for everyone.`);
+    return;
+  }
+  const expectedAbs = s.state==='playing' ? s.offset + (clientToServerNow() - s.started_wall) : s.offset;
+  // The encode always runs from the origin and we can't seek past what ffmpeg
+  // has written yet: hls.js would stall and then play from wherever data
+  // exists (jumping to the episode start when the frontier is seconds in).
+  // Wait for the server's ENCODED FRONTIER instead. (Never wait on
+  // video.buffered — hls.js buffers lazily near the playhead, so it would
+  // never reach the target and the wait would deadlock.)
+  // This covers both a fresh play/skip-ahead and a post-track-switch rebuild.
+  const frontier = (s.encoded_end !== undefined && s.encoded_end !== null)
+                   ? s.encoded_end
+                   : (video.buffered.length ? video.buffered.end(video.buffered.length - 1) + base : base);
+  const rebuilding = session.trkHoldUntil && Date.now() < session.trkHoldUntil;
+  const tgt = rebuilding && session.trkTarget !== undefined ? session.trkTarget : expectedAbs;
+  if (useHlsStream(s) && frontier < tgt - 1) {
+    bufferState.textContent = rebuilding ? '⏳ switching tracks…' : '⏳ buffering…';
+    if (rebuilding) { syncEl.textContent = 'sync: rebuilding'; syncEl.className = 'sync fix'; }
+    session.gestureMuted = true;      // local churn must not rewrite the clock
+    if (!video.paused) { beginApply(); try { video.pause(); } catch(e){} endApply(); }
+    return;
+  }
+  if (rebuilding) {
+    // frontier has arrived (or no wait was needed): seek and resume
+    const targetVid = Math.max(0, tgt - base);
+    if (video.readyState < 1) {
+      const onMeta = () => { try { video.currentTime = targetVid; } catch(e){} video.removeEventListener('loadedmetadata', onMeta); };
+      video.addEventListener('loadedmetadata', onMeta);
+    } else {
+      beginApply();
+      try { video.currentTime = targetVid; } catch(e){}
+      endApply();
+    }
+    session.trkHoldUntil = 0;
+    session.gestureMuted = false;
+    if (s.state === 'playing') video.play().catch(()=>{});
+    return;
+  }
+  // Target is BEFORE the encode origin — that is the only case needing a reload.
+  if (needsTranscodeReload(expectedAbs)) {
+    send({t:'seek', offset: expectedAbs});
+    return;
+  }
+  const expectedVid = Math.max(0, expectedAbs - base);
+  beginApply();
+  try {
+    if (video.readyState < 1) {
+      // not buffered yet; set target once metadata arrives
+      const onMeta = () => { try { video.currentTime = expectedVid; } catch(e){} video.removeEventListener('loadedmetadata', onMeta); };
+      video.addEventListener('loadedmetadata', onMeta);
+    } else if (force || Math.abs(video.currentTime - expectedVid) > THRESHOLD) {
+      video.currentTime = expectedVid;
+    }
+  } catch(e){}
+  endApply();
+  if (s.state === 'playing') {
+    video.play().then(()=>overlayFor('playing')).catch(()=>overlayFor(s.state));
+  } else {
+    if (!video.paused) { beginApply(); video.pause(); endApply(); }
+    overlayFor('paused');
+  }
+}
+
+function renderSession(s){
+  session = s;
+  if (s.track_gen !== undefined) session.track_gen = s.track_gen;
+  if (s.encoded_end !== undefined) session.encoded_end = s.encoded_end;
+  if (s.tracks !== undefined) session.tracks = s.tracks;
+  const label = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
+  titleEl.textContent = label;
+  ovTitle.textContent = '🎬 ' + label;
+  metaEl.textContent = (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
+  clientsEl.textContent = s.clients;
+  if (s.poster) { posterEl.src = s.poster + authQ; posterEl.style.display='block'; }
+  document.getElementById('modeHint').textContent = amHost
+    ? 'You are the HOST — your play/pause/seek controls everyone.'
+    : 'Viewer mode — playback follows the host. Your controls only affect your own player.';
+  setSource(s.id, s.stream, s.offset);
+  applyState(s, true);
+}
+
+let wsAttempts = 0;
+function connect(){
+  if (!sid) { showErr('No session in URL. Use the link the bot posted.'); return; }
+  if (session && session.state === 'ended') return;   // no reconnect after end
+  syncEl.textContent = wsAttempts ? `sync: connecting (try ${wsAttempts+1})…` : 'sync: connecting…';
+  syncEl.className = 'sync';
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws/${sid}${authQ}`);
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'hello') {
+      wsAttempts = 0;
+      amHost = !!m.host;
+      renderSession(m.session);
+      startDriftLoop();
+      measureSkew();          // calibrate server clock as early as possible
+      loadChatHistory();      // load past chat messages on join
+    } else if (m.type === 'state') {
+      applyState(m.session, false);
+      clientsEl.textContent = m.session.clients;
+    } else if (m.type === 'chat') {
+      handleChatMsg(m.message);
+    } else if (m.type === 'pong') {
+      // RFC-style estimate: skew = serverTime - clientTime, corrected for
+      // half the round trip. Re-measured periodically by the drift loop.
+      const rtt = Date.now()/1000 - m._t;         // whole round trip (client clock)
+      const sample = m.server - (Date.now()/1000 - rtt/2);
+      clockSkew = clockSkew ? clockSkew*0.7 + sample*0.3 : sample;  // smooth
+    }
+  };
+  ws.onclose = (ev) => {
+    if (session && session.state === 'ended') return; // session closed normally
+    // 4004 = session gone (expired/purged/restart). Not recoverable: tell the user.
+    if (ev.code === 4004) {
+      syncEl.textContent = 'sync: session gone'; syncEl.className = 'sync fix';
+      overlay.classList.remove('hidden');
+      spinner.style.display='none';
+      joinBtn.style.display='none';
+      ovTitle.textContent = '💤 This watch party no longer exists';
+      ovMsg.textContent = 'The session ended or the server restarted. Ask the bot to /play again — a fresh link will be posted.';
+      return;   // no reconnect
+    }
+    if (ev.code === 4403) {
+      syncEl.textContent = 'sync: bad link'; syncEl.className = 'sync fix';
+      showErr('Invalid or expired link (missing token). Use the link from the bot.');
+      return;
+    }
+    wsAttempts++;
+    if (wsAttempts <= 6) {
+      // maybe a restart: poll sessions.json-backed API — if our sid returns,
+      // the server is back up; reconnect immediately
+      fetch(`/api/session/${sid}${authQ}`).then(r => {
+        if (r.ok) { setTimeout(connect, 800); }
+        else { setTimeout(connect, Math.min(3000 * wsAttempts, 15000)); }
+      }).catch(() => setTimeout(connect, Math.min(3000 * wsAttempts, 15000)));
+    } else {
+      syncEl.textContent = 'sync: offline'; syncEl.className = 'sync fix';
+      showErr('Lost connection to the watch-party server and could not re-establish it. Refresh the page once the server is running again.');
+    }
+  };
+  ws.onerror = () => { try{ws.close();}catch(e){} };
+}
+
+function startDriftLoop(){
+  if (driftTimer) clearInterval(driftTimer);
+  driftTimer = setInterval(() => {
+    // keep the clock-skew estimate fresh (cheap, every 5th tick)
+    if (ws && ws.readyState===1 && (Date.now()/1000) % 10 < 2) send({t:'ping'});
+    if (!session || session.state !== 'playing') return;
+    // NOTE: no `video.paused` early-return here. The catch-up path deliberately
+    // pauses to avoid playing the wrong footage, so bailing out on paused would
+    // strand the player forever (it could never learn the frontier arrived).
+    const frontier = (session.encoded_end !== undefined && session.encoded_end !== null)
+                     ? session.encoded_end
+                     : (video.buffered.length ? video.buffered.end(video.buffered.length - 1) + base : base);
+    const rebuilding = session.trkHoldUntil && Date.now() < session.trkHoldUntil;
+    // Wait for the SERVER's encoded frontier before seeking: hls.js cannot play
+    // past what ffmpeg has written, and waiting on video.buffered would deadlock
+    // (hls.js buffers lazily near the playhead, so it never reaches the target).
+    if (useHlsStream(session) && frontier < expectedAbsolute(session) - 1) {
+      bufferState.textContent = rebuilding ? '⏳ switching tracks…' : '⏳ encoder catching up…';
+      if (rebuilding) { syncEl.textContent = 'sync: rebuilding'; syncEl.className = 'sync fix'; }
+      // Mute gestures for the whole catch-up (also covers a fresh play/skip that
+      // lands ahead of the encoder), so local churn never rewrites the party clock.
+      session.gestureMuted = true;
+      if (!video.paused) { beginApply(); try { video.pause(); } catch(e){} endApply(); }
+      return;
+    }
+    if (rebuilding) { session.trkHoldUntil = 0; }
+    session.gestureMuted = false;   // frontier reached: local gestures are meaningful again
+    if (video.readyState < 2) { bufferState.textContent = '⏳ buffering…'; return; }
+    const expected = expectedAbsolute(session) - base;
+    const drift = video.currentTime - expected;
+    bufferState.textContent = '';
+    // The frontier is past us, so the data exists: correct the position in BOTH
+    // directions. (The old code refused to seek when `drift < -2.5` to avoid
+    // yanking the playhead back while the encoder lagged — but that also blocked
+    // legitimate FORWARD jumps, leaving the player parked near 0 after a switch
+    // instead of returning to the shared position. The frontier check above is
+    // what actually guards against seeking past the encoder.)
+    if (!video.paused && Math.abs(drift) > THRESHOLD) {
+      beginApply();
+      video.currentTime = Math.max(0, expected);
+      endApply();
+      syncEl.textContent = 'sync: correcting';
+      syncEl.className = 'sync fix';
+    } else if (video.paused) {
+      video.play().catch(()=>{});
+    } else {
+      syncEl.textContent = 'sync: locked';
+      syncEl.className = 'sync ok';
+    }
+  }, 2000);
+
+  // The frontier only advances while ffmpeg writes; broadcasts during a rebuild
+  // can be sparse. Poll the server so a waiting client always sees fresh data
+  // (and so a missed broadcast can't strand it in "catching up").
+  if (frontierTimer) clearInterval(frontierTimer);
+  frontierTimer = setInterval(() => {
+    if (!sid) return;
+    fetch(`/api/session/${sid}${authQ}`).then(r => r.ok ? r.json() : null).then(s => {
+      if (!s) return;
+      session.encoded_end = s.encoded_end;
+      session.hls_base = s.hls_base;
+      session.state = s.state;
+      session.offset = s.offset;
+      session.duration = s.duration;
+      if (s.started_wall !== undefined) session.started_wall = s.started_wall;
+    }).catch(()=>{});
+  }, 2000);
+}
+
+let amHost = false;
+function measureSkew(){ send({t:'ping'}); }
+function send(obj){ if (ws && ws.readyState===1) { if (obj.t==='ping') obj._t = Date.now()/1000; ws.send(JSON.stringify(obj)); } }
+
+joinBtn.onclick = () => {
+  overlay.classList.add('hidden');
+  if (amHost) {
+    // Host: broadcast resume-from-shared-position (never local currentTime,
+    // which is 0 before buffering — that reset the party to 0:00 once).
+    const resumeAt = session
+      ? (session.state === 'playing' ? expectedAbsolute(session) : session.offset)
+      : 0;
+    send({t:'play', offset: resumeAt});
+  }
+  // everyone (host included) just plays locally at the synced position;
+  // viewers' play events are not broadcast (host-only control)
+  video.play().catch(()=>{});
+};
+document.getElementById('fsBtn').onclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else stage.requestFullscreen().catch(()=>{});
+};
+video.ondblclick = () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else stage.requestFullscreen().catch(()=>{});
+};
+document.getElementById('resyncBtn').onclick = () => {
+  if (session) send({t:'seek', offset: expectedAbsolute(session)});
+};
+// Skip controls: HOST jumps the whole party; viewers skip locally only
+// (the next state broadcast snaps them back with the host)
+function skipBy(delta){
+  if (!session) return;
+  const from = session.state === 'playing' ? expectedAbsolute(session) : session.offset;
+  const target = Math.max(0, Math.min(from + delta, (session.duration || from + delta)));
+  beginApply();
+  try { video.currentTime = Math.max(0, target - base); } catch(e){}
+  endApply();
+  if (amHost && ws && ws.readyState === 1) send({t:'seek', offset: target});
+}
+document.getElementById('rwBtn').onclick = () => skipBy(-10);
+document.getElementById('ffBtn').onclick = () => skipBy(30);
+
+// Local gestures drive the shared state (suppressed while applying remote state).
+// `session.gestureMuted` is a HARD mute used during a track rebuild: the reload
+// and hls.js's own buffering cause local seek/play/pause events, and if those
+// broadcast as host gestures they overwrite the shared position (a track switch
+// once reset the whole party's clock to ~4s). It must be a separate flag —
+// beginApply() resets suppressUntil to a 900ms window and would clobber it.
+function gesturesMuted(){ return !!(session && session.gestureMuted); }
+video.addEventListener('loadedmetadata', () => send({t:'duration', duration: video.duration + base}));
+video.addEventListener('play', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'play', offset: base + video.currentTime}); });
+video.addEventListener('pause', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'pause'}); });
+video.addEventListener('seeked', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'seek', offset: base + video.currentTime}); });
+
+video.addEventListener('error', () => {
+  showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+});
+
+// Chat
+const chatMessages = document.getElementById('chatMessages');
+const chatForm = document.getElementById('chatForm');
+const chatInput = document.getElementById('chatInput');
+
+function timeStr(ts){
+  const d = new Date(ts * 1000);
+  return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+}
+
+function appendChatMsg(msg, scroll=true){
+  const el = document.createElement('div');
+  el.className = 'chat-msg';
+  const who = document.createElement('span');
+  who.className = 'who';
+  // Host gets a crown, viewers get their nickname (or "Viewer N")
+  if (msg.from === 'host') {
+    who.textContent = '👑 Host';
+    who.style.color = '#f0b232';
+  } else if (msg.nickname) {
+    who.textContent = msg.nickname;
+    who.style.color = '#5865F2';
+  } else {
+    who.textContent = `Viewer ${msg.client_id || '?'}`;
+    who.style.color = '#8b93a7';
+  }
+  const text = document.createElement('span');
+  text.className = 'text';
+  text.textContent = msg.text;
+  const when = document.createElement('span');
+  when.className = 'when';
+  when.textContent = timeStr(msg.ts);
+  el.appendChild(who);
+  el.appendChild(text);
+  el.appendChild(when);
+  chatMessages.appendChild(el);
+  // Keep only last 200 messages in DOM to avoid memory bloat
+  while (chatMessages.children.length > 200) {
+    chatMessages.removeChild(chatMessages.firstChild);
+  }
+  if (scroll) chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+// Load chat history on join
+function loadChatHistory(){
+  fetch(`/api/chat/${sid}${authQ}`).then(r => r.ok ? r.json() : null).then(data => {
+    if (!data || !data.messages) return;
+    chatMessages.innerHTML = '';
+    data.messages.forEach(m => appendChatMsg(m, false));
+    chatMessages.scrollTop = chatMessages.scrollHeight;
+  }).catch(()=>{});
+}
+
+// Send chat message
+chatForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = chatInput.value.trim();
+  if (!text || !ws || ws.readyState !== 1) return;
+  send({t:'chat', text});
+  chatInput.value = '';
+  chatInput.focus();
+});
+
+// Handle incoming chat messages
+function handleChatMsg(m){
+  appendChatMsg(m);
+}
+
+connect();
+</script>
+</body>
+</html>

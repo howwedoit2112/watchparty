@@ -1,0 +1,1660 @@
+"""
+WatchParty — a Discord watch-party bot + synchronized web player.
+
+Architecture:
+  * FastAPI app on :8090
+      - /                      shared player page (one link, everyone opens it)
+      - /api/library           movies + TV shows scanned from the NAS
+      - /api/stream/{sid}      direct HTTP range streaming (browser-safe codecs)
+      - /api/transcode/{sid}   on-the-fly ffmpeg remux/transcode (HEVC/MKV/etc)
+      - /api/poster/{sid}      poster image
+      - /ws/{sid}              WebSocket: shared master clock, broadcast to all clients
+  * discord.py bot (same process)
+      - /play /pause /resume /seek /status /library /end
+
+Resume semantics:
+  * The session holds the master position. "Play" with no offset resumes from it.
+  * When the last viewer disconnects mid-play, the clock freezes (auto-pause),
+    so rejoining later continues exactly where it left off.
+  * /end (or the ws "end" message) closes the session; clients show an ended screen.
+"""
+import asyncio
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Literal
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+# ---------------------------------------------------------------- config
+BASE = Path(__file__).resolve().parent
+CONFIG = json.loads((BASE / "config.json").read_text(encoding="utf-8"))
+PORT = int(CONFIG.get("port", 8090))
+BIND = CONFIG.get("bind", "0.0.0.0")
+MOVIES_DIR = Path(CONFIG.get("movies_dir", "X:/Movies"))
+TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
+BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
+BASE_URL = (CONFIG.get("base_url") or f"http://192.168.50.29:{PORT}").rstrip("/")
+AUTH_TOKEN = CONFIG.get("auth_token", "")
+
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".m4v", ".mov", ".wmv", ".ts", ".mpg", ".mpeg"}
+POSTER_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+SUB_EXTS = {".srt", ".ass", ".vtt"}
+
+# ---------------------------------------------------------------- library scan
+def _clean_name(folder: str) -> str:
+    return re.sub(r"\s*\{[^}]*\}\s*$", "", folder).strip()
+
+def _parse_episode(fname: str):
+    m = re.match(r"^(?P<show>.+?)\s*-\s*S(?P<s>\d{1,3})E(?P<e>\d{1,3})\s*(?:-\s*(?P<t>.*?))?\.[A-Za-z0-9]+$", fname)
+    if not m:
+        return None
+    return int(m.group("s")), int(m.group("e")), (m.group("t") or "").strip()
+
+def scan_library():
+    movies, shows = [], {}
+    if MOVIES_DIR.is_dir():
+        for d in sorted(MOVIES_DIR.iterdir()):
+            if not d.is_dir():
+                continue
+            vids = [f for f in d.iterdir() if f.is_file() and f.suffix.lower() in VIDEO_EXTS]
+            if not vids:
+                continue
+            vid = max(vids, key=lambda f: f.stat().st_size)
+            poster = next((f for f in d.iterdir() if f.suffix.lower() in POSTER_EXTS and f.name.lower().startswith("poster")), None)
+            movies.append({
+                "id": f"m::{d.name}",
+                "title": _clean_name(d.name),
+                "file": str(vid),
+                "poster": str(poster) if poster else None,
+                "subs": [str(f) for f in d.iterdir() if f.suffix.lower() in SUB_EXTS],
+            })
+    if TV_DIR.is_dir():
+        for d in sorted(TV_DIR.iterdir()):
+            if not d.is_dir():
+                continue
+            title = _clean_name(d.name)
+            seasons = {}
+            for sd in d.iterdir():
+                if not sd.is_dir() or not re.match(r"^Season\s*\d+$", sd.name, re.I):
+                    continue
+                sn = int(re.search(r"\d+", sd.name).group())
+                for f in sd.iterdir():
+                    if not f.is_file() or f.suffix.lower() not in VIDEO_EXTS:
+                        continue
+                    ep = _parse_episode(f.name)
+                    if not ep:
+                        continue
+                    s, e, etitle = ep
+                    seasons.setdefault(s, []).append({
+                        "id": f"t::{d.name}::{sn:02d}::{e:02d}",
+                        "season": s, "episode": e, "title": etitle,
+                        "file": str(f),
+                        "subs": [str(x) for x in sd.iterdir() if x.suffix.lower() in SUB_EXTS and x.stem.split(".")[0] == f.stem.split(".")[0]],
+                    })
+            if seasons:
+                poster = next((f for f in d.iterdir() if f.suffix.lower() in POSTER_EXTS and f.name.lower().startswith("poster")), None)
+                ep_count = sum(len(v) for v in seasons.values())
+                shows[title] = {
+                    "id": f"t::{d.name}",
+                    "title": title,
+                    "poster": str(poster) if poster else None,
+                    "seasons": {str(k): sorted(v, key=lambda x: x["episode"]) for k, v in sorted(seasons.items())},
+                    "episodes": ep_count,
+                }
+    return {"movies": movies, "shows": sorted(shows.values(), key=lambda s: s["title"].lower())}
+
+LIB_CACHE_FILE = BASE / "library_cache.json"
+LIB_TTL = 300.0          # soft TTL: after this we refresh in the BACKGROUND
+LIB_COLD_WAIT = 180.0    # cold cache: max wait for the first scan (run off-loop)
+
+# in-process cache entry: {"data":..., "ts":float}
+_LIBRARY = {"data": None, "ts": 0.0}
+_LIB_LOCK = threading.Lock()
+_LIB_REFRESHING = threading.Event()   # single-flight guard
+
+
+def _load_library_disk():
+    """Load the persisted scan. Instant, even on a cold NAS mount."""
+    try:
+        with open(LIB_CACHE_FILE, "r", encoding="utf-8") as f:
+            blob = json.load(f)
+        data = blob.get("data")
+        if data and data.get("movies") is not None and data.get("shows") is not None:
+            return data, float(blob.get("ts", 0))
+    except Exception as e:
+        print(f"[watchparty] library cache load failed: {e}")
+    return None, 0.0
+
+
+def _save_library_disk(data, ts):
+    try:
+        tmp = LIB_CACHE_FILE.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"ts": ts, "data": data}, f)
+        os.replace(tmp, LIB_CACHE_FILE)
+    except Exception as e:
+        print(f"[watchparty] library cache save failed: {e}")
+
+
+def _refresh_library_offloop():
+    """Run the (slow, NAS-bound) scan in a worker thread and persist it.
+
+    Single-flight: concurrent callers share one scan instead of stacking up
+    on the shared drive. Never raises into the caller.
+    """
+    if _LIB_REFRESHING.is_set():
+        return
+    _LIB_REFRESHING.set()
+
+    def _work():
+        try:
+            t0 = time.time()
+            data = scan_library()
+            with _LIB_LOCK:
+                _LIBRARY["data"] = data
+                _LIBRARY["ts"] = time.time()
+            _save_library_disk(data, time.time())
+            print(f"[watchparty] library refreshed in {time.time()-t0:.1f}s "
+                  f"({len(data['movies'])} movies, {len(data['shows'])} shows)")
+        except Exception as e:
+            print(f"[watchparty] library refresh failed: {e}")
+        finally:
+            _LIB_REFRESHING.clear()
+
+    threading.Thread(target=_work, name="lib-refresh", daemon=True).start()
+
+
+def ensure_library_loaded():
+    """Preload the on-disk cache at STARTUP (never blocks on a NAS scan)."""
+    with _LIB_LOCK:
+        if _LIBRARY["data"] is not None:
+            return
+    data, ts = _load_library_disk()
+    if data is not None:
+        with _LIB_LOCK:
+            _LIBRARY["data"] = data
+            _LIBRARY["ts"] = ts
+        age = time.time() - ts
+        print(f"[watchparty] library loaded from cache "
+              f"({len(data['movies'])} movies, {len(data['shows'])} shows, {age/3600:.1f}h old)")
+    # kick a background refresh if the disk copy is stale (or absent)
+    if data is None or time.time() - ts > LIB_TTL:
+        _refresh_library_offloop()
+
+
+async def get_library_async(force=False):
+    """Async wrapper for get_library.
+
+    A warm cache returns instantly. On a COLD cache this waits for the scan to
+    finish rather than giving up early and returning an empty library (which
+    would make /play report "not found" for a title that IS in the library).
+    Callers have already deferred, and Discord's deferred follow-up window is
+    15 minutes, so blocking a worker thread here is safe and correct.
+    """
+    with _LIB_LOCK:
+        if _LIBRARY["data"] is not None and not force:
+            stale = (time.time() - _LIBRARY["ts"]) > LIB_TTL
+            if not stale:
+                return _LIBRARY["data"]
+    return await asyncio.to_thread(get_library, force)
+
+
+def get_library(force=False):
+    """Return the library WITHOUT blocking the event loop on a NAS scan.
+
+    - warm cache  -> instant
+    - stale cache -> instant return + background refresh (never a 60s stall)
+    - cold cache  -> waits for the (single-flight) scan, then returns it
+    """
+    with _LIB_LOCK:
+        data = _LIBRARY["data"]
+        ts = _LIBRARY["ts"]
+
+    stale = force or data is None or (time.time() - ts) > LIB_TTL
+    if not stale:
+        return data
+
+    # Cold cache: nothing to serve, so waiting is the only way to answer
+    # correctly. The old code blocked the EVENT LOOP for the full scan (~60s on
+    # a cold NAS) and blew past Discord's 3s interaction deadline.
+    if data is None:
+        _refresh_library_offloop()
+        deadline = time.time() + LIB_COLD_WAIT
+        while time.time() < deadline:
+            time.sleep(0.05)
+            with _LIB_LOCK:
+                if _LIBRARY["data"] is not None:
+                    return _LIBRARY["data"]
+            if not _LIB_REFRESHING.is_set():
+                break   # scan finished but produced nothing
+        # last resort: the on-disk cache
+        disk, dts = _load_library_disk()
+        if disk is not None:
+            with _LIB_LOCK:
+                _LIBRARY["data"] = disk
+                _LIBRARY["ts"] = dts
+            return disk
+        return {"movies": [], "shows": []}
+
+    _refresh_library_offloop()
+    return data
+
+# ---------------------------------------------------------------- codec probe
+def audio_copy_ok(codec: str | None) -> bool:
+    """Can the browser take this audio codec as-is inside fMP4? (aac/mp3 only)"""
+    return codec in {"aac", "mp3"}
+
+# Subtitle codecs a browser can render as WebVTT once converted from TEXT.
+TEXT_SUB_CODECS = {"ass", "ssa", "subrip", "srt", "mov_text", "webvtt", "text"}
+# Bitmap subtitle codecs: cannot be converted to text, so they must be BURNED
+# into the video (host-only, session-wide — it changes the shared encode).
+IMAGE_SUB_CODECS = {"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"}
+
+def _lang_label(lang: str, title: str, codec: str) -> str:
+    """Human label for a track, e.g. 'Japanese · Original Broadcast Audio'."""
+    names = {"eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
+             "jap": "Japanese", "spa": "Spanish", "fre": "French", "fra": "French",
+             "ger": "German", "deu": "German", "por": "Portuguese", "ita": "Italian",
+             "rus": "Russian", "kor": "Korean", "chi": "Chinese", "zho": "Chinese",
+             "ara": "Arabic", "hin": "Hindi", "und": "", "": ""}
+    langname = names.get((lang or "").lower(), (lang or "").upper())
+    t = (title or "").strip()
+    # Titles from release groups often already repeat the language
+    # ("English English-SRT", "Stereo"); don't duplicate it.
+    if t and langname and t.lower().startswith(langname.lower()):
+        t = t[len(langname):].lstrip(" -_·")
+    if langname and t:
+        out = f"{langname} · {t}"
+    else:
+        out = langname or t
+    return out or "Unknown"
+
+def probe_media(path: str) -> dict:
+    """ffprobe a file -> delivery decision, duration, and selectable tracks."""
+    info = {"delivery": "transcode", "copy_video": False, "copy_audio": False,
+            "duration": 0.0, "audio_tracks": [], "sub_tracks": []}
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+            capture_output=True, timeout=30,
+        )
+        d = json.loads(out.stdout.decode("utf-8", "replace"))
+        info["duration"] = float(d.get("format", {}).get("duration", 0) or 0)
+        vcodec = acodec = None
+        audio_tracks, sub_tracks = [], []
+        for st in d.get("streams", []):
+            ct = st.get("codec_type")
+            tags = st.get("tags", {}) or {}
+            disp = st.get("disposition", {}) or {}
+            if ct == "audio":
+                codec = st.get("codec_name")
+                if acodec is None:
+                    acodec = codec
+                audio_tracks.append({
+                    "index": st.get("index"),
+                    "codec": codec,
+                    "channels": st.get("channels"),
+                    "lang": (tags.get("language") or "").lower(),
+                    "title": tags.get("title") or "",
+                    "default": bool(disp.get("default")),
+                    "label": _lang_label(tags.get("language") or "", tags.get("title") or "", codec or ""),
+                })
+            elif ct == "subtitle":
+                codec = (st.get("codec_name") or "").lower()
+                is_text = codec in TEXT_SUB_CODECS
+                sub_tracks.append({
+                    "index": st.get("index"),
+                    "codec": codec,
+                    "lang": (tags.get("language") or "").lower(),
+                    "title": tags.get("title") or "",
+                    "is_text": is_text,
+                    "is_image": codec in IMAGE_SUB_CODECS,
+                    "default": bool(disp.get("default")),
+                    "label": _lang_label(tags.get("language") or "", tags.get("title") or "", codec),
+                })
+            elif ct == "video" and vcodec is None:
+                vcodec = st.get("codec_name")
+        ext = Path(path).suffix.lower()
+        # ROUTE BY ACTUAL CONTAINER, NOT EXTENSION — .mp4 files that are
+        # really MPEG-TS (stream rips) crash direct delivery.
+        fmt_name = (d.get("format", {}).get("format_name") or "").lower()
+        container_ok = any(c in fmt_name for c in ("mp4", "m4v", "mov", "webm"))
+        if vcodec in {"vp8", "vp9", "av01"} and acodec in {"opus", "vorbis"} and "webm" in fmt_name:
+            info.update(delivery="direct", copy_video=True, copy_audio=True)
+        else:
+            v_ok = vcodec == "h264"
+            a_ok = audio_copy_ok(acodec)
+            info["copy_video"] = v_ok
+            info["copy_audio"] = a_ok
+            if v_ok and a_ok:
+                info["delivery"] = "direct" if container_ok else "remux"
+            elif v_ok:
+                info["delivery"] = "transcode"   # audio-only encode, video copy
+            else:
+                info["delivery"] = "transcode"   # video encode (nvenc)
+        # ---- transport upgrade for track switching -------------------------
+        # A file the browser plays happily as-is still needs the HLS pipeline
+        # when it has MULTIPLE audio tracks: <video> cannot switch audio
+        # streams, so direct delivery silently locks everyone to track 0 (the
+        # English dub) and no audio switch is possible. Same for bitmap subs,
+        # which can only be delivered burned-in. Cheap case is a remux — the
+        # h264 video is copied and only audio is re-muxed.
+        tracks_need_hls = len(audio_tracks) > 1 or any(x.get("is_image") for x in sub_tracks)
+        if info["delivery"] == "direct" and tracks_need_hls:
+            info["delivery"] = "remux" if info["copy_video"] else "transcode"
+        info["audio_tracks"] = audio_tracks
+        info["sub_tracks"] = sub_tracks
+    except Exception as e:
+        print(f"[watchparty] probe failed for {path}: {e}")
+    return info
+
+# ---------------------------------------------------------------- sessions
+SESSION_WS: dict[str, set] = {}
+SESSION_CHAT: dict[str, list] = {}  # sid -> recent chat messages (max 100)
+
+class Session:
+    def __init__(self, item, show_title=None, season=None, episode=None):
+        self.id = uuid.uuid4().hex[:8]
+        self.item = item
+        self.show_title = show_title
+        self.season = season
+        self.episode = episode
+        self.created = time.time()
+        self.last_activity = time.time()
+        self.state = "waiting"                # waiting | playing | paused | ended
+        self.started_at = 0.0
+        self.offset = 0.0
+        self.duration = 0.0
+        self.channel_id = None
+        p = probe_media(item["file"])
+        self.delivery = p["delivery"]         # direct | remux | transcode
+        self.copy_video = p["copy_video"]
+        self.copy_audio = p["copy_audio"]
+        self.duration = p["duration"]
+        # ---- track selection (host-controlled, session-wide) ----------------
+        self.audio_tracks = p.get("audio_tracks", [])
+        self.sub_tracks = p.get("sub_tracks", [])
+        self.audio_track = 0                  # ORDINAL within audio_tracks, not stream index
+        self.sub_choice = "off"               # "off" | {"kind":"text","ord":n} | {"kind":"burn","ord":n}
+        self.track_gen = 0                    # bumped on change -> invalidates HLS
+        self.burn_gen = -1                    # track_gen that the live encode was built with
+        # HLS engine state (transcode path only)
+        self.hls_proc = None
+        self.hls_base = 0.0                   # media time of the first segment
+        self.hls_gen_at = 0.0
+        # Host model: the /play invoker gets a private host link (&h=<token>).
+        # Only host connections may broadcast play/pause/seek; viewers sync only.
+        self.host_token = uuid.uuid4().hex[:12]
+        # remember who the host is (Discord user id) for /host transfer
+        self.host_user = None
+
+    # ---- track helpers -------------------------------------------------
+    def audio_stream_index(self) -> int | None:
+        """ffprobe stream index of the chosen audio track (None -> ffmpeg default)."""
+        if 0 <= self.audio_track < len(self.audio_tracks):
+            return self.audio_tracks[self.audio_track]["index"]
+        return None
+
+    def burn_sub_stream_index(self) -> int | None:
+        """Stream index to BURN in, or None. Only image/unsupported subs burn."""
+        ch = self.sub_choice
+        if isinstance(ch, dict) and ch.get("kind") == "burn":
+            ordn = ch.get("ord", 0)
+            if 0 <= ordn < len(self.sub_tracks):
+                return self.sub_tracks[ordn]["index"]
+        return None
+
+    def effective_copy_audio(self) -> bool:
+        """Per-track audio copy decision (the chosen track may differ in codec)."""
+        idx = self.audio_stream_index()
+        if idx is None:
+            return self.copy_audio
+        for tr in self.audio_tracks:
+            if tr["index"] == idx:
+                return audio_copy_ok(tr.get("codec"))
+        return self.copy_audio
+
+    def tracks_payload(self) -> dict:
+        """Track info + current selection for the client."""
+        return {
+            "audio": self.audio_tracks,
+            "subs": self.sub_tracks,
+            "audio_track": self.audio_track,
+            "sub_choice": self.sub_choice,
+        }
+
+    def progress(self):
+        if self.state == "playing":
+            return min(self.offset + (time.time() - self.started_at), self.duration or 1e9)
+        return self.offset
+
+    def clients(self):
+        return len(SESSION_WS.get(self.id, ()))
+
+    def to_dict(self):
+        stream = f"/api/stream/{self.id}" if self.delivery == "direct" else f"/api/hls/{self.id}/index.m3u8"
+        return {
+            "id": self.id,
+            "title": self.item["title"],
+            "show": self.show_title,
+            "season": self.season,
+            "episode": self.episode,
+            "state": self.state,
+            "offset": self.offset,
+            "started_wall": self.started_at,
+            "progress": self.progress(),
+            "duration": self.duration,
+            "clients": self.clients(),
+            "delivery": self.delivery,
+            "hls_base": self.hls_base,
+            # Encoded frontier (absolute media seconds). The client waits on THIS
+            # before seeking, not on video.buffered: hls.js buffers lazily near
+            # the playhead, so buffered.end() never reflects how far the server
+            # got and a wait on it deadlocks.
+            "encoded_end": (hls_playable_end(self) if self.delivery != "direct" else self.duration),
+            "stream": stream,
+            "poster": f"/api/poster/{self.id}" if self.item.get("poster") else None,
+            "subs": self.item.get("subs", []),
+            "tracks": self.tracks_payload(),
+            "track_gen": self.track_gen,
+        }
+
+SESSIONS: dict[str, Session] = {}
+PERSIST_PATH = BASE / "sessions.json"
+
+def _session_to_disk(s: Session) -> dict:
+    return {
+        "id": s.id,
+        "item": s.item,
+        "show_title": s.show_title,
+        "season": s.season,
+        "episode": s.episode,
+        "state": s.state,
+        "offset": s.offset,
+        "duration": s.duration,
+        "channel_id": s.channel_id,
+        "created": s.created,
+        "last_activity": s.last_activity,
+        "delivery": s.delivery,
+        "copy_video": s.copy_video,
+        "copy_audio": s.copy_audio,
+        "hls_base": s.hls_base,
+        # track selection survives restarts
+        "audio_track": s.audio_track,
+        "sub_choice": s.sub_choice,
+        "audio_tracks": s.audio_tracks,
+        "sub_tracks": s.sub_tracks,
+        "track_gen": s.track_gen,
+        # The host capability token MUST persist: a restored session without it
+        # crashes every ws connection (host check reads s.host_token), so the
+        # host's DM'd link has to keep working across restarts.
+        "host_token": s.host_token,
+        "host_user": s.host_user,
+    }
+
+def save_sessions():
+    try:
+        data = [_session_to_disk(s) for s in SESSIONS.values()]
+        PERSIST_PATH.write_text(json.dumps(data), encoding="utf-8")
+    except Exception as e:
+        print(f"[watchparty] save_sessions failed: {e}")
+
+def load_sessions():
+    """Restore sessions from disk (resume across server restarts)."""
+    try:
+        if not PERSIST_PATH.is_file():
+            return
+        data = json.loads(PERSIST_PATH.read_text(encoding="utf-8"))
+        now = time.time()
+        for d in data:
+            if not isinstance(d, dict) or "id" not in d or "item" not in d:
+                continue
+            s = Session.__new__(Session)   # skip probe_media; probe data was saved
+            s.id = d["id"]
+            s.item = d["item"]
+            s.show_title = d.get("show_title")
+            s.season = d.get("season")
+            s.episode = d.get("episode")
+            s.state = d.get("state", "waiting")
+            s.offset = float(d.get("offset", 0))
+            s.duration = float(d.get("duration", 0))
+            s.channel_id = d.get("channel_id")
+            s.created = float(d.get("created", now))
+            s.last_activity = float(d.get("last_activity", now))
+            s.delivery = d.get("delivery", "transcode")
+            s.copy_video = d.get("copy_video", False)
+            s.copy_audio = d.get("copy_audio", False)
+            s.audio_tracks = d.get("audio_tracks", [])
+            s.sub_tracks = d.get("sub_tracks", [])
+            s.audio_track = int(d.get("audio_track", 0) or 0)
+            s.sub_choice = d.get("sub_choice", "off")
+            s.track_gen = int(d.get("track_gen", 0) or 0)
+            # Restore the host identity; mint one only for legacy rows that
+            # predate persistence (a missing attribute used to crash every ws).
+            s.host_token = d.get("host_token") or uuid.uuid4().hex[:12]
+            s.host_user = d.get("host_user")
+            s.burn_gen = -1                    # never trust a restored burn encode
+            s.hls_proc = None                  # never restore a live process
+            # A session saved by an older build may have a mid-file origin
+            # (the origin used to follow the playhead). Segments on disk are
+            # purged at startup, so reset to 0 — a full encode, seekable anywhere.
+            saved_base = float(d.get("hls_base", 0.0))
+            s.hls_base = 0.0 if saved_base > 0.5 else saved_base
+            s.hls_gen_at = 0.0
+            s.started_at = 0.0
+            # anything that was "playing" at shutdown resumes as paused
+            if s.state == "playing":
+                s.state = "paused"
+            SESSIONS[s.id] = s
+    except Exception as e:
+        print(f"[watchparty] load_sessions failed: {e}")
+
+def _auth_ok(token: str | None) -> bool:
+    if not AUTH_TOKEN:
+        return True
+    return token is not None and token == AUTH_TOKEN
+
+async def broadcast(s: Session):
+    data = {"type": "state", "session": s.to_dict()}
+    dead = []
+    for ws in list(SESSION_WS.get(s.id, ())):
+        try:
+            await ws.send_json(data)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        SESSION_WS.get(s.id, set()).discard(ws)
+
+async def _end_session(s: Session):
+    """Close a session: capture position, notify clients, drop state."""
+    if s.state == "playing":
+        s.offset = s.progress()
+    s.state = "ended"
+    # drop from the registry first so no new request can reach a dead session
+    SESSIONS.pop(s.id, None)
+    SESSION_WS.pop(s.id, None)
+    stop_hls_runner(s)   # kill the ffmpeg writer
+    # keep hls segments for ~1h in case viewers reload; sweeper purges later
+    save_sessions()
+    await broadcast(s)
+    for ws in list(SESSION_WS.get(s.id, ())):
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+async def _rebuild_watchdog(sid: str, gen: int, max_seconds: float = 900.0):
+    """Broadcast state while the encoder catches up to the shared position.
+
+    Clients wait for `encoded_end` to pass their position before seeking (they
+    cannot seek past what ffmpeg has written). Nothing else broadcasts while the
+    frontier advances — the clock only moves on play/pause/seek — so without
+    these pushes a waiting client would never learn the frontier moved and would
+    sit on "buffering" forever.
+
+    `gen` is the track_gen at launch; a newer track switch supersedes us, and
+    the loop also exits once the encode has passed the session position.
+    """
+    t0 = time.time()
+    try:
+        while time.time() - t0 < max_seconds:
+            await asyncio.sleep(2)
+            s = SESSIONS.get(sid)
+            if s is None or s.track_gen != gen:
+                return
+            await broadcast(s)
+            if s.delivery == "direct":
+                return
+            try:
+                if hls_playable_end(s) + 1 >= s.progress():
+                    await broadcast(s)
+                    return          # frontier reached the playhead
+            except Exception:
+                pass
+            proc = getattr(s, "hls_proc", None)
+            if proc is None or proc.poll() is not None:
+                return              # encode finished (covers the whole file)
+    except Exception as e:
+        print(f"[watchparty] frontier watchdog error: {e}")
+
+async def sweeper():
+    """Background cleanup: auto-end finished media, purge long-idle sessions."""
+    while True:
+        await asyncio.sleep(60)
+        changed = False
+        now = time.time()
+        for sid in list(SESSIONS.keys()):
+            s = SESSIONS.get(sid)
+            if s is None:
+                continue
+            if s.duration > 0 and s.state in ("playing", "paused") and s.progress() >= s.duration - 0.5:
+                await _end_session(s)
+                changed = True
+            elif not SESSION_WS.get(sid) and now - s.last_activity > 12 * 3600:
+                stop_hls_runner(s)
+                SESSIONS.pop(sid, None)
+                changed = True
+        # HLS disk hygiene: purge segment dirs for dead sessions after 1h
+        if HLS_ROOT.is_dir():
+            for d in HLS_ROOT.iterdir():
+                if d.is_dir() and d.name not in SESSIONS and now - d.stat().st_mtime > 3600:
+                    import shutil
+                    shutil.rmtree(d, ignore_errors=True)
+        if changed:
+            save_sessions()
+
+def find_item(query: str, season: int | None, episode: int | None):
+    lib = get_library()
+    q = query.strip().lower()
+    for m in lib["movies"]:
+        if m["title"].lower() == q:
+            return m, None, None, None
+    for m in lib["movies"]:
+        if m["title"].lower().startswith(q):
+            return m, None, None, None
+    show = None
+    for s in lib["shows"]:
+        if s["title"].lower() == q:
+            show = s
+            break
+    if show is None:
+        for s in lib["shows"]:
+            if s["title"].lower().startswith(q):
+                show = s
+                break
+    if show is None:
+        for s in lib["shows"]:
+            if q in s["title"].lower():
+                show = s
+                break
+    if show is None:
+        for m in lib["movies"]:
+            if q in m["title"].lower():
+                return m, None, None, None
+        return None, None, None, None
+    if season is None or episode is None:
+        first = None
+        for sn, eps in sorted(show["seasons"].items(), key=lambda kv: int(kv[0])):
+            if eps:
+                first = eps[0]
+                break
+        if first is None:
+            return None, None, None, None
+        return first, show["title"], first["season"], first["episode"]
+    for e in show["seasons"].get(str(season), []):
+        if e["episode"] == episode:
+            return e, show["title"], season, episode
+    return None, None, None, None
+
+
+# ---------------------------------------------------------------- HLS engine
+HLS_ROOT = BASE / "hls"
+HLS_SEG_SECONDS = 4.0
+
+def _ffmpeg_src_args(s: Session, start: float) -> list:
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    if start > 0.5:
+        args += ["-ss", f"{start:.3f}"]
+    args += ["-i", str(Path(s.item["file"]))]
+
+    # ---- track selection ------------------------------------------------
+    # audio: map the host's chosen track explicitly (0:a:0 was hardcoded, which
+    # made the Japanese track unreachable on dual-audio anime releases)
+    a_idx = s.audio_stream_index()
+    burn_idx = s.burn_sub_stream_index()
+    args += ["-map", "0:v:0", "-map", f"0:a:{s.audio_track}?" if a_idx is not None else "0:a:0?"]
+    if burn_idx is not None:
+        args += ["-map", f"0:{burn_idx}"]
+    args += ["-sn", "-dn"]
+
+    # ---- video: burn bitmap subs when requested -------------------------
+    if burn_idx is not None:
+        # PGS/DVD subs are bitmaps: no text conversion exists, so overlay them
+        # onto the video. This re-encodes video even when the codec is h264.
+        args += ["-filter_complex", f"[0:v:0][0:{burn_idx}]overlay[vout]",
+                 "-map", "[vout]",
+                 "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
+                 "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
+                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+    elif s.copy_video:
+        args += ["-c:v", "copy"]
+    else:
+        args += ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
+                 "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
+                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+
+    # ---- audio: per-TRACK copy decision (a Japanese DTS track must encode
+    # even when the English AAC default could be copied) ------------------
+    if s.effective_copy_audio():
+        args += ["-c:a", "copy"]
+    else:
+        args += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    return args
+
+def _hls_session_dir(sid: str) -> Path:
+    d = HLS_ROOT / sid
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+def ensure_hls_runner(s: Session, start: float):
+    """Ensure the session has an HLS writer serving the whole file.
+
+    THE ENCODE ALWAYS RUNS FROM `s.hls_base`, THE SESSION ORIGIN, WHICH NEVER
+    MOVES. Letting the origin follow the current position caused two bugs:
+    every segment behind the switch was deleted (you could not scrub back), and
+    the client's media<->stream mapping re-zeroed at the new origin (media 4:20
+    displayed as 0:00). A fixed origin also keeps segment indices meaningful
+    across restarts.
+
+    Because it runs from the origin and covers the whole file, a request for a
+    position AHEAD of the encoder simply means "wait" — it is NOT a reason to
+    restart. (Restarting on every playlist request killed the encode before it
+    could progress: ffmpeg got wiped every couple of seconds and crawled.)
+    A restart is needed only when the encode is gone/finished early, or when a
+    track switch invalidated what is on disk.
+    """
+    d = _hls_session_dir(s.id)
+    track_switched = getattr(s, "burn_gen", None) != s.track_gen
+    if track_switched:
+        stop_hls_runner(s)
+        s.burn_gen = s.track_gen
+    end = hls_playable_end(s)
+    if track_switched:
+        end = s.hls_base - 1            # nothing on disk is playable any more
+    proc = getattr(s, "hls_proc", None)
+    proc_alive = proc is not None and proc.poll() is None
+    if proc_alive and not track_switched:
+        return          # running: it will reach `start` on its own
+    if not track_switched and end > s.hls_base + 1 and start <= end + 2:
+        return          # finished (or covers the whole file): segments suffice
+    # Need a (re)build from the fixed origin: wipe stale segments first.
+    if proc is not None:
+        stop_hls_runner(s)
+    for old in d.glob("seg*.ts"):
+        try:
+            old.unlink()
+        except Exception:
+            pass
+    try:
+        (d / "index.m3u8").unlink()
+    except Exception:
+        pass
+    args = _ffmpeg_src_args(s, s.hls_base)
+    # PLAYLIST-TYPE EVENT tells hls.js segments are append-only: it must NOT
+    # sync to the live edge (that caused start-at-frontier + constant buffering)
+    args += ["-f", "hls",
+             "-hls_time", "4", "-hls_list_size", "0",
+             "-hls_playlist_type", "event",
+             "-hls_flags", "temp_file+append_list",
+             "-hls_segment_filename", str(d / "seg%06d.ts"),
+             str(d / "index.m3u8")]
+    err_log = HLS_ROOT / f"ffmpeg_{s.id}.log"
+    s.hls_proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=open(err_log, "wb"))
+    s.hls_gen_at = time.time()
+    s.last_activity = time.time()
+
+def stop_hls_runner(s: Session):
+    if getattr(s, "hls_proc", None):
+        try:
+            s.hls_proc.kill()
+            s.hls_proc.wait(timeout=5)
+        except Exception:
+            pass
+        s.hls_proc = None
+
+def hls_playable_end(s: Session) -> float:
+    """Last media timestamp encoded so far (from the playlist)."""
+    d = _hls_session_dir(s.id)
+    pl = d / "index.m3u8"
+    if not pl.is_file():
+        return s.hls_base
+    try:
+        total = 0.0
+        for m in re.finditer(r"#EXTINF:([\d.]+)", pl.read_text(encoding="utf-8", errors="replace")):
+            total += float(m.group(1))
+        return s.hls_base + total
+    except Exception:
+        return s.hls_base
+
+# ---------------------------------------------------------------- fastapi app
+app = FastAPI(title="WatchParty")
+app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
+
+@app.get("/")
+async def index(t: str | None = None):
+    if not _auth_ok(t):
+        return PlainTextResponse("unauthorized", status_code=403)
+    return FileResponse(str(BASE / "static" / "index.html"))
+
+@app.get("/api/library")
+async def api_library(t: str | None = None):
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    # never block the web loop on a NAS scan either
+    return JSONResponse(await get_library_async())
+
+@app.get("/api/sessions")
+async def api_sessions(t: str | None = None):
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    return JSONResponse([s.to_dict() for s in SESSIONS.values()])
+
+@app.get("/api/session/{sid}")
+async def api_session(sid: str, t: str | None = None):
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    return JSONResponse(s.to_dict())
+
+@app.get("/api/stream/{sid}")
+async def stream(sid: str, t: str | None = None):
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    path = Path(s.item["file"])
+    if not path.is_file():
+        raise HTTPException(404, "media file missing")
+    return FileResponse(str(path))
+
+@app.get("/api/hls/{sid}/index.m3u8")
+async def hls_playlist(sid: str, t: str | None = None):
+    """Serve the session's HLS playlist, starting the encode on demand."""
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    ensure_hls_runner(s, s.progress())
+    pl = _hls_session_dir(s.id) / "index.m3u8"
+    # brief wait for the very first segment, but NEVER hold the request long:
+    # hls.js's manifest timeout (~10s) races this — a late joiner during an
+    # encode restart got a hung request and sat on "sync: connecting" forever.
+    for _ in range(8):
+        if pl.is_file():
+            break
+        await asyncio.sleep(0.25)
+    if not pl.is_file():
+        # hls.js retries the manifest with its own backoff (we raised retries)
+        return PlainTextResponse("#EXTM3U\n", status_code=503,
+                                 media_type="application/vnd.apple.mpegurl")
+    return PlainTextResponse(pl.read_text(encoding="utf-8", errors="replace"),
+                             media_type="application/vnd.apple.mpegurl")
+
+@app.get("/api/hls/{sid}/{seg}")
+async def hls_segment(sid: str, seg: str, t: str | None = None):
+    """Serve a single HLS segment (.ts)."""
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    if not re.fullmatch(r"seg\d{6}\.ts", seg):
+        raise HTTPException(404, "no such segment")
+    f = _hls_session_dir(s.id) / seg
+    if not f.is_file():
+        raise HTTPException(404, "no such segment")
+    return FileResponse(str(f), media_type="video/mp2t")
+
+
+@app.get("/api/poster/{sid}")
+async def poster(sid: str, t: str | None = None):
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s or not s.item.get("poster") or not Path(s.item["poster"]).is_file():
+        raise HTTPException(404, "no poster")
+    return FileResponse(str(s.item["poster"]))
+
+@app.get("/api/sub/{sid}/{idx}")
+async def sub(sid: str, idx: int, t: str | None = None):
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    subs = s.item.get("subs", [])
+    if idx < 0 or idx >= len(subs):
+        raise HTTPException(404, "no such subtitle")
+    return FileResponse(str(subs[idx]))
+
+@app.get("/api/subvtt/{sid}/{idx}")
+async def subvtt(sid: str, idx: int, t: str | None = None, base: float = 0.0,
+                 stream: int | None = None):
+    """Serve WebVTT for a subtitle.
+
+    `stream` = ffprobe stream index for an EMBEDDED subtitle; when omitted, `idx`
+    indexes the sidecar subtitle FILES that sit next to the media on the NAS.
+    """
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    shift = 0.0
+    if s.delivery != "direct" and base > 0.5:
+        # HLS timeline restarts at 0 after -ss; shift subs back to match
+        shift = -(s.hls_base if s.hls_base else base)
+
+    if stream is not None:
+        # embedded track: extract with ffmpeg (ASS/SubRip/mov_text -> SRT)
+        text = await asyncio.to_thread(_extract_embedded_subs, s, stream)
+        if text is None:
+            raise HTTPException(404, "no such embedded subtitle")
+        return PlainTextResponse(_to_vtt(text, ".srt", shift), media_type="text/vtt")
+
+    subs = s.item.get("subs", [])
+    if idx < 0 or idx >= len(subs):
+        raise HTTPException(404, "no such subtitle")
+    path = Path(subs[idx])
+    text = await asyncio.to_thread(path.read_text, encoding="utf-8", errors="replace")
+    vtt = _to_vtt(text, path.suffix.lower(), shift)
+    return PlainTextResponse(vtt, media_type="text/vtt")
+
+# Cache extracted embedded subs per (file, stream) — a re-read costs ~1s+ over SMB
+_EMB_SUB_CACHE: dict[tuple, str] = {}
+
+def _extract_embedded_subs(s: Session, stream_idx: int) -> str | None:
+    """ffmpeg-extract an embedded TEXT subtitle stream to SRT text (or None)."""
+    track = next((x for x in s.sub_tracks if x["index"] == stream_idx), None)
+    if track is None or not track.get("is_text"):
+        return None      # bitmap subs cannot be converted to text
+    key = (s.item["file"], stream_idx)
+    if key in _EMB_SUB_CACHE:
+        return _EMB_SUB_CACHE[key]
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(Path(s.item["file"])),
+             "-map", f"0:{stream_idx}", "-f", "srt", "-"],
+            capture_output=True, timeout=120,
+        )
+        if r.returncode != 0:
+            print(f"[watchparty] sub extract failed ({stream_idx}): {r.stderr.decode('utf-8','replace')[-200:]}")
+            return None
+        text = r.stdout.decode("utf-8", "replace")
+        if text.strip():
+            _EMB_SUB_CACHE[key] = text
+            return text
+    except Exception as e:
+        print(f"[watchparty] sub extract error: {e}")
+    return None
+
+def _ts_shift(ts: str, shift: float) -> str:
+    """Shift a VTT timestamp (hh:mm:ss.mmm) by `shift` seconds, clamped at 0."""
+    m = re.match(r"(\d+):(\d+):(\d+)\.(\d+)", ts)
+    if not m:
+        return ts
+    h, mi, se, ms = (int(x) for x in m.groups())
+    total = h * 3600 + mi * 60 + se + ms / 1000 + shift
+    if total < 0:
+        total = 0
+    h, rem = divmod(int(total), 3600)
+    mi, se = divmod(rem, 60)
+    ms = int(round((total - int(total)) * 1000))
+    if ms >= 1000:
+        se += 1; ms = 0
+    return f"{h:02d}:{mi:02d}:{se:02d}.{ms:03d}"
+
+def _to_vtt(text: str, ext: str, shift: float = 0.0) -> str:
+    if ext == ".vtt" and shift == 0:
+        return text
+    lines = text.splitlines()
+    out = ["WEBVTT", ""]
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if not line:
+            i += 1
+            continue
+        if ext == ".srt" and "-->" in line:
+            ts = _ts_shift(line.split("-->")[0].strip().replace(",", "."), shift)
+            end = _ts_shift(line.split("-->")[1].strip().split()[0].replace(",", "."), shift)
+            out.append(f"{ts} --> {end}")
+            i += 1
+            buf = []
+            while i < len(lines) and lines[i].strip():
+                buf.append(lines[i].strip())
+                i += 1
+            out.extend(buf)
+            out.append("")
+            continue
+        if ext == ".ass" and line.startswith("Dialogue:"):
+            # split ONLY at the first 9 commas — the Text field may contain
+            # commas itself ("Hello, world"), and splitting naively truncated
+            # every such cue to its first word.
+            parts = [p.strip() for p in line.split(":", 1)[1].split(",", 9)]
+            if len(parts) >= 10:
+                raw = parts[9]
+                # Drawing commands ({\p1}) render as coordinate soup in VTT — skip.
+                if not re.search(r"\\p[1-9]", raw):
+                    ts = _ass_ts(parts[1])
+                    end = _ass_ts(parts[2])
+                    body = _ass_clean(raw)
+                    if ts and end and body:
+                        if shift:
+                            ts = _ts_shift(ts, shift)
+                            end = _ts_shift(end, shift)
+                        out.append(f"{ts} --> {end}")
+                        out.append(body)
+                        out.append("")
+            i += 1
+            continue
+        i += 1
+    return "\n".join(out)
+
+def _ass_ts(t: str) -> str | None:
+    """ASS/SSA timestamp -> WebVTT timestamp (hh:mm:ss.mmm).
+
+    Modern ASS writes `h:mm:ss.cc` (DOT before the centiseconds); only ancient
+    SSA used a colon there. Requiring the colon dropped EVERY dialogue line of
+    an .ass sidecar and the client received an empty VTT — the "subtitles do
+    nothing" bug. Accept both forms, and 2-digit (centiseconds) or 3-digit
+    (milliseconds) fractions.
+    """
+    m = re.match(r"(\d+):(\d+):(\d+)[.:](\d{1,3})", t)
+    if not m:
+        return None
+    h, mi, s, frac = m.groups()
+    ms = int((frac + "00")[:3])
+    return f"{int(h):02d}:{int(mi):02d}:{int(s):02d}.{ms:03d}"
+
+_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+
+def _ass_clean(text: str) -> str:
+    """ASS dialogue text -> plain VTT: strip override/drawing tags, unescape
+    \\N / \\n (line breaks) and \\h (hard space)."""
+    text = _ASS_TAG_RE.sub("", text)
+    text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    return text.strip()
+
+@app.get("/api/health")
+async def health():
+    return {"ok": True, "sessions": len(SESSIONS), "time": time.time()}
+
+@app.get("/api/chat/{sid}")
+async def api_chat(sid: str, t: str | None = None):
+    """Get chat history for a session (last 50 messages)."""
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    chat = SESSION_CHAT.get(sid, [])[-50:]
+    return JSONResponse({"messages": chat})
+
+@app.post("/api/dev/session")
+async def dev_session(title: str, season: int | None = None, episode: int | None = None):
+    if os.environ.get("WATCHPARTY_DEV") != "1":
+        raise HTTPException(403, "dev endpoint disabled")
+    item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
+    if item is None:
+        raise HTTPException(404, f"not found: {title}")
+    s = await asyncio.to_thread(Session, item, show, sn, ep)
+    SESSIONS[s.id] = s
+    save_sessions()
+    out = s.to_dict()
+    out["host_token"] = s.host_token   # dev-only: lets tests build host links
+    return JSONResponse(out)
+
+# ---------------------------------------------------------------- websocket sync
+@app.websocket("/ws/{sid}")
+async def ws_endpoint(ws: WebSocket, sid: str):
+    # accept FIRST so close codes reach the client (codes sent pre-accept
+    # collapse to 1006 in browsers, losing the reason)
+    await ws.accept()
+    if not _auth_ok(ws.query_params.get("t")):
+        await ws.close(code=4403)
+        return
+    s = SESSIONS.get(sid)
+    if not s:
+        await ws.close(code=4004)   # session gone/expired
+        return
+    is_host = bool(ws.query_params.get("h")) and ws.query_params.get("h") == getattr(s, "host_token", None)
+    await ws.send_json({"type": "hello", "session": s.to_dict(), "host": is_host})
+    if is_host:
+        s.host_ws = ws
+    SESSION_WS.setdefault(s.id, set()).add(ws)
+    try:
+        while True:
+            msg = await ws.receive_text()
+            s.last_activity = time.time()
+            try:
+                data = json.loads(msg)
+            except json.JSONDecodeError:
+                continue
+            t = data.get("t")
+            # HOST-ONLY control: viewers may ping/pong and report duration but
+            # never move the shared clock (join storms bounced everyone before)
+            if not is_host and t in ("play", "pause", "seek", "end", "track"):
+                await ws.send_json({"type": "denied", "why": "viewer"})
+                changed = False
+            else:
+                changed = True
+            if t == "track":
+                # Host switches audio track and/or subtitles for EVERYONE.
+                # Guarded explicitly: the viewer check above only suppresses the
+                # broadcast, so a mutation here would still land without it.
+                if not is_host:
+                    changed = False
+                else:
+                    a = data.get("audio_track")
+                    sc = data.get("sub_choice")
+                    touched = False
+                    needs_rebuild = False
+                    if a is not None:
+                        try:
+                            a = int(a)
+                        except (TypeError, ValueError):
+                            a = -1
+                        if 0 <= a < len(s.audio_tracks) and a != s.audio_track:
+                            s.audio_track = a
+                            touched = True
+                            needs_rebuild = True
+                    if sc is not None:
+                        # normalise: "off" | {"kind":"text","ord":n}
+                        #            | {"kind":"burn","ord":n} | {"kind":"ext","idx":n}
+                        was_burn = isinstance(s.sub_choice, dict) and s.sub_choice.get("kind") == "burn"
+                        now_burn = isinstance(sc, dict) and sc.get("kind") == "burn"
+                        norm = None
+                        if sc == "off":
+                            norm = "off"
+                        elif isinstance(sc, dict) and sc.get("kind") in ("text", "burn", "ext"):
+                            try:
+                                if sc["kind"] == "ext":
+                                    n = int(sc.get("idx", 0))
+                                    if 0 <= n < len(s.item.get("subs", [])):
+                                        norm = {"kind": "ext", "idx": n}
+                                else:
+                                    n = int(sc.get("ord", 0))
+                                    if 0 <= n < len(s.sub_tracks):
+                                        tr = s.sub_tracks[n]
+                                        # text tracks render via <track>; image tracks burn in
+                                        if sc["kind"] == "text" and tr.get("is_text"):
+                                            norm = {"kind": "text", "ord": n}
+                                        elif sc["kind"] == "burn" and tr.get("is_image"):
+                                            norm = {"kind": "burn", "ord": n}
+                            except (TypeError, ValueError):
+                                norm = None
+                        if norm is not None and norm != s.sub_choice:
+                            s.sub_choice = norm
+                            touched = True
+                            # Only a BURN change invalidates the encode (pixels
+                            # are baked into the video). Text/ext subs render
+                            # client-side per viewer — rebuilding for them
+                            # restarted ffmpeg and reloaded every client for
+                            # nothing.
+                            needs_rebuild = needs_rebuild or was_burn or now_burn
+                    if touched:
+                        if needs_rebuild:
+                            # segments built with the old streams are now wrong.
+                            # Rebuild immediately (don't wait for a client to
+                            # re-request the playlist) so the switch is instant.
+                            s.track_gen += 1
+                            if s.delivery != "direct":
+                                ensure_hls_runner(s, s.progress())
+                                # a rebuild from the origin can take a while; push
+                                # frontier updates so waiting clients release as soon
+                                # as the encode passes their position
+                                asyncio.create_task(_rebuild_watchdog(s.id, s.track_gen))
+                        await broadcast(s)
+                        save_sessions()
+                    changed = False
+            elif t == "play":
+                off = data.get("offset")
+                if off is not None:
+                    s.offset = max(0.0, float(off))
+                # no offset = resume from the session's shared position
+                s.started_at = time.time()
+                s.state = "playing"
+                if s.delivery != "direct":
+                    ensure_hls_runner(s, s.progress())
+                    asyncio.create_task(_rebuild_watchdog(s.id, s.track_gen))
+            elif t == "pause":
+                if s.state == "playing":
+                    s.offset = s.progress()
+                s.state = "paused"
+                # keep the runner alive: segments keep growing so any viewer
+                # can resume/seek instantly; the sweeper stops it when idle
+            elif t == "seek":
+                s.offset = max(0.0, float(data.get("offset", 0)))
+                if s.state == "playing":
+                    s.started_at = time.time()
+                if s.delivery != "direct":
+                    ensure_hls_runner(s, s.offset)
+                    asyncio.create_task(_rebuild_watchdog(s.id, s.track_gen))
+            elif t == "duration":
+                # HLS clients report playlist-derived durations that shrink
+                # mid-encode and grow past the file on re-encode; the server
+                # already knows the true duration from ffprobe. Ignore.
+                changed = False
+            elif t == "ping":
+                await ws.send_json({"type": "pong", "server": time.time(), "_t": data.get("_t")})
+                changed = False
+            elif t == "chat":
+                # Chat messages are broadcast to everyone, not just host
+                text = (data.get("text") or "")[:200].strip()
+                if text:
+                    msg = {
+                        "from": "host" if is_host else None,
+                        "nickname": data.get("nickname"),
+                        "client_id": str(uuid.uuid4())[:6],
+                        "text": text,
+                        "ts": time.time(),
+                    }
+                    chat = SESSION_CHAT.setdefault(s.id, [])
+                    chat.append(msg)
+                    if len(chat) > 100:
+                        chat.pop(0)
+                    # Broadcast to all clients in session
+                    for w in list(SESSION_WS.get(s.id, ())):
+                        try:
+                            await w.send_json({"type": "chat", "message": msg})
+                        except Exception:
+                            pass
+                changed = False
+            elif t == "end":
+                await _end_session(s)
+                return
+            else:
+                changed = False
+            if changed:
+                await broadcast(s)
+                save_sessions()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        SESSION_WS.get(s.id, set()).discard(ws)
+        if getattr(s, "host_ws", None) is ws:
+            s.host_ws = None
+        # Host leaving = clock freezes (party holds position until host returns).
+        # Viewers leaving never touch the clock.
+        if is_host and s.state == "playing" and not SESSION_WS.get(s.id):
+            s.offset = s.progress()
+            s.state = "paused"
+            save_sessions()
+
+# ---------------------------------------------------------------- discord bot
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+@bot.event
+async def on_ready():
+    try:
+        synced = await bot.tree.sync()
+        print(f"[watchparty] logged in as {bot.user} — {len(synced)} commands synced")
+    except Exception as e:
+        print(f"[watchparty] tree sync failed: {e}")
+
+def _fmt_ts(sec: float) -> str:
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+@bot.tree.command(name="play", description="Start a watch party for a movie or TV episode")
+@app_commands.describe(title="Movie title, or show title", season="Season number (TV shows)", episode="Episode number (TV shows)")
+async def play(interaction: discord.Interaction, title: str, season: int | None = None, episode: int | None = None):
+    # Acknowledge IMMEDIATELY — Discord kills an un-acked interaction at 3s, and
+    # library lookup + ffprobe were both running synchronously on the event loop.
+    await interaction.response.defer(ephemeral=False)
+    item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
+    if item is None:
+        await interaction.followup.send(f"😕 Couldn't find **{title}** in the library. Try `/library` to see what's available.", ephemeral=True)
+        return
+    # one party per channel: end any previous session in this channel
+    for old in [x for x in SESSIONS.values() if x.channel_id == interaction.channel_id]:
+        await _end_session(old)
+    # Session.__init__ runs ffprobe (blocking, up to 30s on a bad NAS read)
+    s = await asyncio.to_thread(Session, item, show, sn, ep)
+    SESSIONS[s.id] = s
+    s.channel_id = interaction.channel_id
+    s.host_user = interaction.user.id
+    save_sessions()
+    label = item["title"]
+    if show:
+        label = f"{show} — S{sn:02d}E{ep:02d} {item['title']}"
+    viewer_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "")
+    host_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "") + f"&h={s.host_token}"
+    embed = discord.Embed(
+        title=f"🎬 {label}",
+        description=(
+            f"Everyone opens the link below in a browser — playback follows the **host**.\n"
+            f"Only the host can play/pause/seek (or use `/pause` `/resume` `/seek`).\n\n"
+            f"🔗 [Open the watch party (viewer)]({viewer_link})"
+        ),
+        color=0x5865F2,
+    )
+    if item.get("poster"):
+        try:
+            embed.set_thumbnail(url=f"{BASE_URL}/api/poster/{s.id}" + (f"?t={AUTH_TOKEN}" if AUTH_TOKEN else ""))
+        except Exception:
+            pass
+    mode_note = {"direct": "native", "remux": "remuxing", "transcode": "transcoding (NVENC)"}[s.delivery]
+    embed.set_footer(text=f"Session {s.id} · {mode_note} · host: {interaction.user}")
+    await interaction.followup.send(embed=embed)
+    # host link goes ONLY to the invoker as an ephemeral message
+    await interaction.followup.send(
+        f"🎬 You're the **host** of **{label}**.\n"
+        f"Open this link to control playback (play/pause/seek + skip buttons):\n{host_link}\n\n"
+        f"Share nothing — viewers use the link in the channel. If you want to hand over hosting: `/host @person`.",
+        ephemeral=True,
+    )
+
+def _session_for(interaction: discord.Interaction) -> Session | None:
+    for s in SESSIONS.values():
+        if s.channel_id == interaction.channel_id:
+            return s
+    return None
+
+@bot.tree.command(name="pause", description="Pause the current watch party")
+async def pause(interaction: discord.Interaction):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if s.state == "playing":
+        s.offset = s.progress()
+    s.state = "paused"
+    await broadcast(s)
+    await interaction.response.send_message(f"⏸️ Paused at {_fmt_ts(s.offset)}")
+
+@bot.tree.command(name="resume", description="Resume the current watch party")
+async def resume(interaction: discord.Interaction):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if s.state != "playing":
+        s.started_at = time.time()
+        s.state = "playing"
+        await broadcast(s)
+    await interaction.response.send_message(f"▶️ Resumed at {_fmt_ts(s.offset)}")
+
+@bot.tree.command(name="seek", description="Seek the watch party to a timestamp (e.g. 1h20m, 90m, 5400)")
+@app_commands.describe(ts="Timestamp: 5400, 90m, 1h20m, 01:20:00")
+async def seek(interaction: discord.Interaction, ts: str):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    sec = _parse_ts(ts)
+    if sec is None:
+        await interaction.response.send_message("Couldn't parse that timestamp. Try `1h20m`, `90m`, or `01:20:00`.", ephemeral=True)
+        return
+    s.offset = max(0.0, min(sec, s.duration or sec))
+    if s.state == "playing":
+        s.started_at = time.time()
+    await broadcast(s)
+    await interaction.response.send_message(f"⏩ Seeking to {_fmt_ts(s.offset)}")
+
+@bot.tree.command(name="end", description="End the current watch party in this channel")
+async def end(interaction: discord.Interaction):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    label = s.item["title"]
+    if s.show_title:
+        label = f"{s.show_title} — S{s.season:02d}E{s.episode:02d}"
+    await _end_session(s)
+    await interaction.response.send_message(f"🏁 **{label}** watch party ended. Everyone's player will close out.")
+
+@bot.tree.command(name="host", description="Transfer hosting of the watch party to another user")
+@app_commands.describe(user="The person who should take over as host")
+async def host(interaction: discord.Interaction, user: discord.User):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if s.host_user != interaction.user.id:
+        await interaction.response.send_message("Only the current host can transfer hosting.", ephemeral=True)
+        return
+    old_token = s.host_token
+    s.host_token = uuid.uuid4().hex[:12]   # invalidate the old host link
+    s.host_user = user.id
+    save_sessions()
+    host_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "") + f"&h={s.host_token}"
+    await interaction.response.send_message(
+        f"🎬 **{user.display_name}** is now the host. Their control link has been sent to them privately.",
+        ephemeral=False,
+    )
+    try:
+        await user.send(f"🎬 You're now the **host** of the watch party in **{interaction.guild.name}#{interaction.channel.name if interaction.guild else 'DM'}**.\nOpen this link to control playback:\n{host_link}")
+    except Exception:
+        # DMs closed: post the link in-channel but hide the token so only the
+        # new host can reconstruct... simplest honest fallback: tell them to
+        # ask the bot via /hostlink (below) in DM.
+        await interaction.channel.send(
+            f"{user.mention} — you're now the host! I couldn't DM you your control link. "
+            f"Open your DMs to me and type `/hostlink`, or have the previous host run `/host` on you again.",
+            delete_after=120,
+        )
+
+@bot.tree.command(name="hostlink", description="Get your host link (if you're the host) — sent privately")
+async def hostlink(interaction: discord.Interaction):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if s.host_user != interaction.user.id:
+        await interaction.response.send_message("You're not the host of this watch party.", ephemeral=True)
+        return
+    host_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "") + f"&h={s.host_token}"
+    await interaction.response.send_message(f"🎬 Your host link:\n{host_link}", ephemeral=True)
+
+@bot.tree.command(name="audio", description="Switch the audio track for everyone (host only)")
+@app_commands.describe(track="Track number from /tracks, or a language like jpn / eng / japanese")
+async def audio(interaction: discord.Interaction, track: str):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if s.host_user != interaction.user.id:
+        await interaction.response.send_message("Only the host can change tracks.", ephemeral=True)
+        return
+    if not s.audio_tracks:
+        await interaction.response.send_message("This file has no selectable audio tracks.", ephemeral=True)
+        return
+    idx = _resolve_audio(s, track)
+    if idx is None:
+        opts = ", ".join(f"{i}={t['label']}" for i, t in enumerate(s.audio_tracks))
+        await interaction.response.send_message(f"Couldn't match `{track}`. Options: {opts}", ephemeral=True)
+        return
+    s.audio_track = idx
+    s.track_gen += 1
+    if s.delivery != "direct":
+        ensure_hls_runner(s, s.progress())
+    await interaction.response.send_message(
+        f"🔊 Audio switched to **{s.audio_tracks[idx]['label']}** for everyone.")
+    await broadcast(s)
+    save_sessions()
+
+@bot.tree.command(name="tracks", description="List the audio and subtitle tracks in the current media")
+async def tracks(interaction: discord.Interaction):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if not s.audio_tracks and not s.sub_tracks:
+        await interaction.response.send_message("This file has no selectable tracks (single audio, no embedded subs).", ephemeral=True)
+        return
+    lines = []
+    lines.append("**Audio**" + (" · current: " + s.audio_tracks[s.audio_track]["label"] if s.audio_tracks else ""))
+    for i, t in enumerate(s.audio_tracks):
+        mark = "▶" if i == s.audio_track else " "
+        lines.append(f"{mark} `{i}` {t['label']} ({t['codec']}{' ' + str(t['channels']) + 'ch' if t.get('channels') else ''})")
+    if s.sub_tracks:
+        cur = s.sub_choice
+        curdesc = "off" if cur == "off" else (f"{s.sub_tracks[cur['ord']]['label']}" if isinstance(cur, dict) else "off")
+        lines.append(f"\n**Subtitles** · current: {curdesc}")
+        for i, t in enumerate(s.sub_tracks):
+            kind = "burned in" if t.get("is_image") else ("text" if t.get("is_text") else "unsupported")
+            lines.append(f"  `{i}` {t['label']} ({t['codec']}, {kind})")
+    if s.item.get("subs"):
+        lines.append(f"\n{len(s.item['subs'])} sidecar subtitle file(s) also available")
+    lines.append("\nSubtitles are per-viewer — everyone picks their own in the player. `/subs` sets the default for new joiners (host only).")
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+@bot.tree.command(name="subs", description="Turn subtitles on/off or pick a track (host only)")
+@app_commands.describe(track="Track number from /tracks, a language like eng / spanish, or 'off'")
+async def subs(interaction: discord.Interaction, track: str):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    if s.host_user != interaction.user.id:
+        await interaction.response.send_message("Only the host can change subtitles.", ephemeral=True)
+        return
+    if track.strip().lower() in ("off", "none", "no"):
+        was_burn = isinstance(s.sub_choice, dict) and s.sub_choice.get("kind") == "burn"
+        s.sub_choice = "off"
+        if was_burn:
+            s.track_gen += 1
+            if s.delivery != "direct":
+                ensure_hls_runner(s, s.progress())
+        await interaction.response.send_message("💬 Subtitles off.")
+        await broadcast(s)
+        save_sessions()
+        return
+    choice, desc = _resolve_sub(s, track)
+    if choice is None:
+        opts = ", ".join(f"{i}={t['label']}" for i, t in enumerate(s.sub_tracks)) or "(none)"
+        await interaction.response.send_message(
+            f"Couldn't match `{track}`. Embedded options: {opts}. Use `/tracks` for detail.", ephemeral=True)
+        return
+    was_burn = isinstance(s.sub_choice, dict) and s.sub_choice.get("kind") == "burn"
+    s.sub_choice = choice
+    # text/ext choices are client-side per viewer; only BURN changes re-encode
+    now_burn = isinstance(choice, dict) and choice.get("kind") == "burn"
+    if was_burn or now_burn:
+        s.track_gen += 1
+        if s.delivery != "direct":
+            ensure_hls_runner(s, s.progress())
+    note = " (burned into the video — everyone sees it)" if choice.get("kind") == "burn" else ""
+    await interaction.response.send_message(f"💬 Subtitles: **{desc}**{note}")
+    await broadcast(s)
+    save_sessions()
+
+def _resolve_audio(s: Session, token: str):
+    """Match an audio track by ordinal or language/name."""
+    t = token.strip().lower()
+    if t.isdigit() and 0 <= int(t) < len(s.audio_tracks):
+        return int(t)
+    for i, tr in enumerate(s.audio_tracks):
+        if t and (t == (tr.get("lang") or "").lower() or t in (tr.get("label") or "").lower()
+                  or t in (tr.get("title") or "").lower()):
+            return i
+    return None
+
+def _resolve_sub(s: Session, token: str):
+    """Match a subtitle track (or a sidecar file) by ordinal or language."""
+    t = token.strip().lower()
+    if t.isdigit() and 0 <= int(t) < len(s.sub_tracks):
+        tr = s.sub_tracks[int(t)]
+        if tr.get("is_text"):
+            return {"kind": "text", "ord": int(t)}, tr["label"]
+        if tr.get("is_image"):
+            return {"kind": "burn", "ord": int(t)}, tr["label"]
+        return None, None
+    for i, tr in enumerate(s.sub_tracks):
+        if t and (t == (tr.get("lang") or "").lower() or t in (tr.get("label") or "").lower()):
+            if tr.get("is_text"):
+                return {"kind": "text", "ord": i}, tr["label"]
+            if tr.get("is_image"):
+                return {"kind": "burn", "ord": i}, tr["label"]
+    # sidecar files (.ass/.srt next to the media): match by their language token
+    # e.g. "... - S01E04 - The Threat.eng.ass" -> "eng"
+    for i, p in enumerate(s.item.get("subs", [])):
+        name = str(p).replace("/", "\\").split("\\")[-1]
+        m = re.search(r"\.([a-z]{2,3})\.(ass|ssa|srt|vtt)$", name, re.I)
+        lang = (m.group(1) if m else "").lower()
+        if t and (t == lang or t in name.lower()):
+            return {"kind": "ext", "idx": i}, (lang.upper() if lang else f"File {i+1}")
+    return None, None
+
+@bot.tree.command(name="status", description="Show the current watch party status")
+async def status(interaction: discord.Interaction):
+    s = _session_for(interaction)
+    if not s:
+        await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
+        return
+    state_icon = {"playing": "▶️", "paused": "⏸️", "waiting": "⏳"}[s.state]
+    mode = {"direct": "", "remux": " (remux)", "transcode": " (transcoding)"}[s.delivery]
+    extra = ""
+    if s.audio_tracks:
+        extra += f"\n🔊 {s.audio_tracks[s.audio_track]['label']}"
+    if isinstance(s.sub_choice, dict):
+        ordn = s.sub_choice.get("ord")
+        if ordn is not None and ordn < len(s.sub_tracks):
+            burn = " (burned in)" if s.sub_choice.get("kind") == "burn" else ""
+            extra += f"\n💬 {s.sub_tracks[ordn]['label']}{burn}"
+    await interaction.response.send_message(
+        f"{state_icon} **{s.item['title']}**{mode} — {_fmt_ts(s.progress())} / {_fmt_ts(s.duration)} · {s.clients()} watching · end with /end{extra}"
+    )
+
+@bot.tree.command(name="library", description="Browse the media library")
+@app_commands.describe(kind="movies or shows", query="Search term (optional)")
+async def library(interaction: discord.Interaction, kind: Literal["movies", "shows"], query: str | None = None):
+    await interaction.response.defer(ephemeral=True)
+    lib = await get_library_async()
+    src = lib["movies"] if kind == "movies" else lib["shows"]
+    q = (query or "").lower()
+    if q:
+        src = [x for x in src if q in x["title"].lower()]
+    lines = [f"• {x['title']}" + (f"  ({x['episodes']} eps)" if kind == "shows" else "") for x in src[:25]]
+    if not lines:
+        lines = ["(nothing found)"]
+    await interaction.followup.send(f"**{kind.title()}** ({len(src)} total)\n" + "\n".join(lines), ephemeral=True)
+
+def _parse_ts(ts: str) -> float | None:
+    ts = ts.strip().lower().replace(" ", "")
+    if re.fullmatch(r"\d+", ts):
+        return float(ts)
+    if re.fullmatch(r"\d+m", ts):
+        return float(ts[:-1]) * 60
+    if re.fullmatch(r"\d+h", ts):
+        return float(ts[:-1]) * 3600
+    if re.fullmatch(r"\d+h\d+m", ts):
+        h, m = ts.split("h")
+        return float(h) * 3600 + float(m) * 60
+    m = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})", ts)
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    m = re.fullmatch(r"(\d+):(\d{1,2})", ts)
+    if m:
+        return int(m.group(1)) * 60 + int(m.group(2))
+    return None
+
+# ---------------------------------------------------------------- main
+async def main():
+    import uvicorn
+    load_sessions()
+    # Preload the persisted library cache so the FIRST /play is instant.
+    # Runs in a thread: a cold NAS must never delay the web/bot coming up.
+    asyncio.create_task(asyncio.to_thread(ensure_library_loaded))
+    cfg = uvicorn.Config(app, host=BIND, port=PORT, log_level="warning")
+    server = uvicorn.Server(cfg)
+    tasks = [asyncio.create_task(server.serve(), name="web"),
+             asyncio.create_task(sweeper(), name="sweeper")]
+    if BOT_TOKEN:
+        tasks.append(asyncio.create_task(bot.start(BOT_TOKEN), name="discord"))
+    else:
+        print("[watchparty] no bot token — running web server only (Discord commands disabled)")
+    await asyncio.gather(*tasks)
+
+if __name__ == "__main__":
+    asyncio.run(main())

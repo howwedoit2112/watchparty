@@ -1,0 +1,9 @@
+{
+  "port": 8090,
+  "bind": "0.0.0.0",
+  "base_url": "http://localhost:8090",
+  "movies_dir": "X:/Movies",
+  "tv_dir": "X:/TV Shows",
+  "bot_token": "",
+  "auth_token": ""
+}

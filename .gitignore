@@ -1,0 +1,15 @@
+# --- secrets & machine-specific state (never commit) ---
+config.json
+sessions.json
+library_cache.json
+
+# --- runtime artifacts ---
+hls/
+*.log
+ffprobe_err_*.log
+
+# --- python ---
+.venv/
+venv/
+__pycache__/
+*.pyc

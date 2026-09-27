@@ -1,0 +1,147 @@
+# WatchParty
+
+A self-hosted Discord watch-party bot + synchronized web player for your NAS media
+library. The bot **only mints the link** — everything else (play/pause, skip,
+audio, subtitles, chat) is baked into the web app so friends just click and watch.
+No installs, no slash commands needed to watch.
+
+Everyone opens ONE link in their browser. The server is the master clock — it
+holds the timeline and every player syncs to it, so everyone is on the same frame.
+No one is "the streamer."
+
+## Philosophy: app-first
+
+The Discord bot exists to post the link (`/play`). **All viewing features live in
+the web app** and must work for a friend who has never typed a slash command:
+
+- **Play / pause / skip / seek** — host controls the shared clock; everyone follows
+- **Audio track selection** — host-only (changing it re-encodes the shared stream)
+- **Subtitles** — **per-viewer**; everyone picks their own language in the player
+- **Party chat** — below the player
+- **Re-sync** — one click when a device drifts
+
+Discord commands are a *secondary* interface (useful for scripting/quick ops),
+never a requirement for watching.
+
+## Architecture
+
+- FastAPI on `:8090` serves media off the NAS (`X:` mount) — direct range
+  streaming for browser-native files (h264+aac in mp4/mov/webm), HLS for
+  everything else (HEVC/MKV dominate the anime library → NVENC transcode, or a
+  cheap remux when only the container is the problem).
+- `/ws/{sid}` WebSocket: server holds `state` / `offset` / `started_wall`;
+  clients compute `expected = offset + (now - started_wall)` and auto-correct
+  drift. Client wall-clock skew is measured via ws ping/pong and compensated.
+- **One HLS encode per session**, fixed origin (`hls_base` never moves).
+  Viewers wait for the server's `encoded_end` frontier before seeking — never
+  on `video.buffered` (hls.js buffers lazily; that wait deadlocks).
+- Segments are `.ts` files + an EVENT playlist (`-hls_playlist_type event`) so
+  hls.js treats them as append-only instead of live-syncing to the encode edge.
+- Sessions persist to `sessions.json` (resume positions survive restarts).
+- **Host model**: whoever ran `/play` gets a private link with `&h=<token>`;
+  the channel embed is a viewer link. Host gestures steer the party clock;
+  viewer gestures are local-only (server sends `{type:'denied'}` on ws moves).
+
+## Subtitles (per-viewer, in-app)
+
+- Sidecar files next to the media (`.ass` / `.ssa` / `.srt` / `.vtt`) and
+  embedded text tracks are all converted to WebVTT by `/api/subvtt/...` and
+  rendered as client-side `<track>` elements.
+- Because rendering is client-side, **each viewer picks their own subtitles**
+  from the `💬 Subtitles` select (or the native CC button). The server's
+  `sub_choice` is only the *default for new joiners* — it never overrides a
+  viewer's own pick.
+- Bitmap subs (PGS/DVD) can't become text: they are **burned into the video**
+  server-side (host-only, session-wide). The picker shows them as
+  "(burned in — always on)".
+- ASS conversion notes (each of these was a real bug):
+  - modern ASS timestamps are `h:mm:ss.cc` (dot) — legacy SSA used a colon;
+    support both or every cue silently vanishes
+  - split the Dialogue line at the **first 9 commas only** — the text field may
+    contain commas
+  - strip `{...}` override tags and unescape `\N` / `\n` / `\h`
+  - skip `{\p1}` drawing-command lines (coordinate soup in VTT)
+
+## Quick reference
+
+```
+# run (dev, no Discord):  WATCHPARTY_DEV=1 .venv/Scripts/python.exe watchparty.py
+# run (production):       run.bat  (or WatchParty-Start.bat on the desktop)
+# health:                 curl -s http://127.0.0.1:8090/api/health
+# sessions:               curl -s "http://127.0.0.1:8090/api/sessions?t=<auth_token>"
+# subtitles as served:    curl -s "http://127.0.0.1:8090/api/subvtt/<sid>/0?t=<auth_token>"
+```
+
+Config (`config.json`, template in `config.example.json`):
+
+| key | meaning |
+|---|---|
+| `port` / `bind` | 8090 / 0.0.0.0 |
+| `base_url` | public address embedded in links (DDNS hostname or LAN IP) |
+| `movies_dir` / `tv_dir` | NAS library roots |
+| `bot_token` | the bot's OWN Discord token (never the Hermes bot's) |
+| `auth_token` | secret in every link; gates every endpoint via `?t=` |
+
+## Tests
+
+- `tests/test_subvtt.py` — offline: converts a real `.ass` from the library and
+  asserts cue counts / comma preservation / tag stripping / shift math.
+  Needs no server.
+- `tests/player_smoke.py` — real-browser (headless Chrome over CDP) end-to-end:
+  loads the player, picks a subtitle track, asserts cues load in the browser,
+  that a broadcast re-apply does not clobber the pick, and that native-CC flips
+  are captured. Needs a running server + an existing session.
+- `scripts/sync_test.py` — protocol-level: resume-from-shared-position,
+  multi-client counts, pause offset capture, seek. No browser needed.
+
+## Setup (one-time)
+
+1. Create a Discord bot app (https://discord.com/developers/applications):
+   New Application → Bot → Reset Token. Invite with
+   `scope=bot applications.commands`.
+   - Message Content Intent is NOT needed (slash commands only).
+2. `cp config.example.json config.json` and fill in `bot_token` + `auth_token`
+   (generate: `python -c "import secrets; print(secrets.token_urlsafe(24))"`).
+3. `py -3.13 -m venv .venv && .venv/Scripts/python.exe -m pip install -r requirements.txt`
+4. `run.bat`
+
+## Friends outside your LAN
+
+The player link uses `base_url` in `config.json`.
+- **Port-forward + DDNS** (in use): `http://trihardgaming.tplinkdns.com:8090` —
+  friends click and watch, zero installs.
+- **LAN only**: `http://192.168.50.29:8090` for anyone on the home network.
+- Bandwidth leaves your line: ~3–8 Mbps for 1080p, ~15–35 Mbps for 4K.
+
+## Pitfalls (each cost a debugging session)
+
+- **Launchers must hard-code the project venv.** A bare `python` resolves by
+  ambient PATH order (Python313/314, Hermes venv) and the winner may lack
+  `discord.py` → `ModuleNotFoundError` on double-click. The agent shell is a
+  false green (it prepends the Hermes venv) — validate under the real registry PATH.
+- **Never run the NAS library scan on the event loop** (~60s for 1.2k movies /
+  16k episodes → Discord's 3s ack deadline kills `/play`). Persistent
+  `library_cache.json` + startup preload + background refresh + `asyncio.to_thread`.
+- **Route by actual container, not extension** — stream-rip `.mp4` files are
+  often MPEG-TS; browsers can't demux raw TS. `probe_media` reads ffprobe's
+  `format_name`.
+- **hls.js does not propagate playlist query params to segments** — inject the
+  token via `xhrSetup` or every segment 403s while the playlist returns 200.
+- **A track switch must not move the HLS origin** and must not rewrite the
+  shared clock — `gestureMuted` is a hard mute; a timed suppress window loses.
+- Text/ext subtitle changes need **no re-encode and no reload**: only a BURN
+  change bumps `track_gen`.
+- Native Windows tools can't read MSYS paths (`X:/...`, never `/x/...`).
+
+## Notes
+
+- Uses its OWN bot token — it cannot share the Hermes bot token (Discord
+  disconnects two processes on one token).
+- Sessions persist to `sessions.json`; resume positions survive restarts.
+- Dev mode: `WATCHPARTY_DEV=1` enables `POST /api/dev/session` for testing
+  without Discord.
+
+## Commands (secondary interface)
+
+`/play`, `/pause`, `/resume`, `/seek`, `/status`, `/end`, `/host`, `/hostlink`,
+`/tracks`, `/audio`, `/subs` (sets the default for new joiners), `/library`.
