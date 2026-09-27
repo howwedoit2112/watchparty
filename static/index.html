@@ -50,6 +50,7 @@
   .nick-label { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:600; text-transform:none; letter-spacing:0; }
   .nick-label input { width:130px; background:#0b0d12; color:var(--text); border:1px solid #2a3346; border-radius:6px; padding:4px 9px; font-size:12px; outline:none; }
   .nick-label input:focus { border-color:var(--accent); }
+  .nick-set { padding:4px 10px !important; font-size:12px !important; }
   .chat-messages { flex:1; overflow-y:auto; padding:10px 14px; display:flex; flex-direction:column; gap:6px; min-height:120px; max-height:240px; }
   .chat-msg { font-size:13px; line-height:1.45; word-break:break-word; }
   .chat-msg .who { font-weight:700; margin-right:6px; }
@@ -108,6 +109,7 @@
       <span>💬 Party Chat</span>
       <label class="nick-label" for="nickInput">Chatting as
         <input type="text" id="nickInput" placeholder="Your name" maxlength="24" autocomplete="off">
+        <button type="button" id="nickSetBtn" class="btn ghost nick-set">Set</button>
       </label>
     </div>
     <div class="chat-messages" id="chatMessages"></div>
@@ -706,6 +708,9 @@ function connect(){
     if (m.type === 'hello') {
       wsAttempts = 0;
       amHost = !!m.host;
+      // Server read our nickname from the join-time cookie: fill the field if
+      // it's empty (e.g. first visit with a cookie set by another browser tab).
+      if (m.nickname && !nickInput.value) nickInput.value = m.nickname;
       renderSession(m.session);
       startDriftLoop();
       measureSkew();          // calibrate server clock as early as possible
@@ -890,13 +895,32 @@ const chatForm = document.getElementById('chatForm');
 const chatInput = document.getElementById('chatInput');
 const nickInput = document.getElementById('nickInput');
 
-// Viewer nickname: persisted locally so it survives reloads. localStorage does
-// the same job as a cookie here but never rides every HTTP request — the name
-// only travels with chat messages.
+// Viewer nickname: stored in a COOKIE (not localStorage) because cookies ride
+// the WebSocket handshake — the server reads it at JOIN time, so your name is
+// already applied the moment you enter a party, and it survives reloads and
+// new sessions. Explicit "Set" button so it's obvious when it saves.
 const NICK_KEY = 'wp_nick';
-try { nickInput.value = localStorage.getItem(NICK_KEY) || ''; } catch(e){}
-nickInput.addEventListener('input', () => {
-  try { localStorage.setItem(NICK_KEY, nickInput.value.trim().slice(0, 24)); } catch(e){}
+function getNickCookie(){
+  const m = document.cookie.match(/(?:^|;\s*)wp_nick=([^;]*)/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+function setNickCookie(v){
+  // 1 year; SameSite=Lax keeps it off cross-site requests (the ws handshake
+  // is same-site, so it still rides along automatically)
+  document.cookie = 'wp_nick=' + encodeURIComponent(v) + '; max-age=31536000; path=/; SameSite=Lax';
+}
+let nickSaved = getNickCookie();
+if (nickSaved) nickInput.value = nickSaved;   // auto-applied on join
+const nickSetBtn = document.getElementById('nickSetBtn');
+function applyNick(){
+  nickSaved = nickInput.value.trim().slice(0, 24);
+  setNickCookie(nickSaved);
+  nickSetBtn.textContent = nickSaved ? 'Saved ✓' : 'Cleared ✓';
+  setTimeout(() => { nickSetBtn.textContent = 'Set'; }, 1600);
+}
+nickSetBtn.addEventListener('click', applyNick);
+nickInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); applyNick(); }
 });
 
 function timeStr(ts){
@@ -911,7 +935,7 @@ function appendChatMsg(msg, scroll=true){
   who.className = 'who';
   // Host gets a crown, viewers get their nickname (or "Viewer N")
   if (msg.from === 'host') {
-    who.textContent = '👑 Host';
+    who.textContent = msg.nickname ? ('👑 ' + msg.nickname) : '👑 Host';
     who.style.color = '#f0b232';
   } else if (msg.nickname) {
     who.textContent = msg.nickname;
@@ -952,7 +976,9 @@ chatForm.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = chatInput.value.trim();
   if (!text || !ws || ws.readyState !== 1) return;
-  const nickname = nickInput.value.trim();
+  const nickname = nickInput.value.trim().slice(0, 24);
+  // send what's in the box even if Set wasn't clicked; keep the cookie fresh
+  if (nickname && nickname !== nickSaved) { nickSaved = nickname; setNickCookie(nickname); }
   send({t:'chat', text, nickname: nickname || undefined});
   chatInput.value = '';
   chatInput.focus();

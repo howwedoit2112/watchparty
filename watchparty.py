@@ -565,6 +565,25 @@ def _auth_ok(token: str | None) -> bool:
         return True
     return token is not None and token == AUTH_TOKEN
 
+
+# ---------------------------------------------------------------- nickname cookie
+# The nickname lives in a COOKIE (not localStorage) because cookies ride the
+# WebSocket handshake automatically: the server can read the viewer's name the
+# moment they connect, so it is applied at JOIN time, not after a first pick.
+NICK_COOKIE = "wp_nick"
+NICK_MAX = 24
+
+def _clean_nick(raw: str | None) -> str | None:
+    """Trim, cap, and strip control chars; '' -> None."""
+    if not raw:
+        return None
+    raw = "".join(ch for ch in raw if ch.isprintable()).strip()
+    return raw[:NICK_MAX] or None
+
+def _nick_from_ws(ws: WebSocket) -> str | None:
+    """Read the viewer's nickname from the ws handshake cookies."""
+    return _clean_nick(ws.cookies.get(NICK_COOKIE))
+
 async def broadcast(s: Session):
     data = {"type": "state", "session": s.to_dict()}
     dead = []
@@ -1124,7 +1143,10 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         await ws.close(code=4004)   # session gone/expired
         return
     is_host = bool(ws.query_params.get("h")) and ws.query_params.get("h") == getattr(s, "host_token", None)
-    await ws.send_json({"type": "hello", "session": s.to_dict(), "host": is_host})
+    # Nickname is auto-applied from the visitor cookie at JOIN time, so early
+    # chat messages already carry the right name even before they type it.
+    nick = _nick_from_ws(ws)
+    await ws.send_json({"type": "hello", "session": s.to_dict(), "host": is_host, "nickname": nick})
     if is_host:
         s.host_ws = ws
     SESSION_WS.setdefault(s.id, set()).add(ws)
@@ -1248,10 +1270,13 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 # Chat messages are broadcast to everyone, not just host
                 text = (data.get("text") or "")[:200].strip()
                 if text:
+                    # Prefer the message's own nickname (it may be fresher than
+                    # the handshake cookie) and fall back to the join-time cookie
+                    # so a viewer who already set a name is always attributed.
+                    nick = _clean_nick(data.get("nickname")) or _nick_from_ws(ws)
                     msg = {
                         "from": "host" if is_host else None,
-                        # sanitize: clients can send arbitrary payloads
-                        "nickname": (data.get("nickname") or "").strip()[:24] or None,
+                        "nickname": nick,
                         "client_id": str(uuid.uuid4())[:6],
                         "text": text,
                         "ts": time.time(),
