@@ -157,6 +157,16 @@ let subLastChoice = 'off';   // this viewer's own subtitle pick ('off' until the
 let lastSetWant = null;      // <track> index last APPLIED by the app (divergence = native CC use)
 let ccCooldownUntil = 0;     // ignore CC observation right after a source rebuild
 let ccTimer = null;
+// Remember the viewer's pick across reloads (Plex-style). Invalid picks for a
+// different session are ignored by subChoiceValid() -> falls back to default.
+const SUB_PREF_KEY = 'wp_sub_pref';
+try {
+  const savedPref = JSON.parse(localStorage.getItem(SUB_PREF_KEY) || 'null');
+  if (savedPref) { subTouched = true; subLastChoice = savedPref; }
+} catch(e){}
+function saveSubPref(){
+  try { localStorage.setItem(SUB_PREF_KEY, JSON.stringify(subLastChoice)); } catch(e){}
+}
 
 function fmt(s){ s=Math.max(0,Math.floor(s)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), ss=s%60;
   return (h? h+':'+String(m).padStart(2,'0') : m)+':'+String(ss).padStart(2,'0'); }
@@ -407,6 +417,7 @@ function captureNativeCC(){
   const choice = trackIndexToChoice(want);
   subTouched = true;
   subLastChoice = choice;
+  saveSubPref();
   lastSetWant = want;
   syncSubSelect(choice);
   noteFor(choice);
@@ -518,6 +529,7 @@ subSel.onchange = (e) => {
   else if (v.startsWith('burn:')) choice = {kind:'burn', ord: parseInt(v.slice(5), 10)};
   subTouched = true;
   subLastChoice = choice;
+  saveSubPref();
   applySubChoice(choice);
 };
 
