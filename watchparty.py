@@ -404,6 +404,17 @@ class Session:
         self.host_token = uuid.uuid4().hex[:12]
         # remember who the host is (Discord user id) for /host transfer
         self.host_user = None
+        # ---- season queue (binge mode) --------------------------------------
+        # Items queued to play AFTER this one: [{item, show_title, season,
+        # episode}]. On end-of-media the head is swapped in-place (same session
+        # id, same link, same chat) so a whole season plays without a new
+        # request per episode. media_gen bumps on every swap: clients reload
+        # the source when it changes (an HLS URL is identical across episodes,
+        # so the counter is the only reliable change signal).
+        self.queue: list = []
+        self.media_gen = 0
+        self.advancing = False
+        self.qwd_task = None    # auto-advance watchdog task (per session)
 
     # ---- track helpers -------------------------------------------------
     def audio_stream_index(self) -> int | None:
@@ -474,6 +485,18 @@ class Session:
             "subs": self.item.get("subs", []),
             "tracks": self.tracks_payload(),
             "track_gen": self.track_gen,
+            # getattr defaults: to_dict() is the serializer behind EVERY
+            # broadcast, so a Session built without __init__ (legacy restore,
+            # tests) must not be able to crash the whole party here. Same
+            # lesson as host_token.
+            "media_gen": getattr(self, "media_gen", 0),
+            # Up-next rail: display-only payload (no file paths leave the server)
+            "queue": [
+                {"title": q["item"].get("title"), "show": q.get("show_title"),
+                 "season": q.get("season"), "episode": q.get("episode")}
+                for q in getattr(self, "queue", [])
+            ],
+            "queue_hint": _queue_hint(self),
         }
 
 SESSIONS: dict[str, Session] = {}
@@ -507,6 +530,14 @@ def _session_to_disk(s: Session) -> dict:
         # host's DM'd link has to keep working across restarts.
         "host_token": s.host_token,
         "host_user": s.host_user,
+        # binge queue survives restarts; media_gen rides along so a client
+        # that stayed connected across a restart still reloads correctly
+        "queue": [
+            {"item": q["item"], "show_title": q.get("show_title"),
+             "season": q.get("season"), "episode": q.get("episode")}
+            for q in s.queue
+        ],
+        "media_gen": s.media_gen,
     }
 
 def save_sessions():
@@ -554,6 +585,11 @@ def load_sessions():
             # predate persistence (a missing attribute used to crash every ws).
             s.host_token = d.get("host_token") or uuid.uuid4().hex[:12]
             s.host_user = d.get("host_user")
+            q = d.get("queue")
+            s.queue = [x for x in q if isinstance(x, dict) and x.get("item")] if isinstance(q, list) else []
+            s.media_gen = int(d.get("media_gen", 0) or 0)
+            s.advancing = False
+            s.qwd_task = None
             s.burn_gen = -1                    # never trust a restored burn encode
             s.hls_proc = None                  # never restore a live process
             s.hls_logfh = None
@@ -672,6 +708,237 @@ async def _end_session(s: Session):
         except Exception:
             pass
 
+# ---------------------------------------------------------------- binge queue
+def _label(item, show, sn, ep) -> str:
+    if show and sn and ep:
+        return f"{show} — S{int(sn):02d}E{int(ep):02d} {item.get('title') or ''}".strip()
+    return item.get("title") or "unknown"
+
+def _sys_msg(s: Session, text: str) -> dict:
+    """Append a system line to the session chat (returns the message)."""
+    msg = {"from": "system", "nickname": None, "client_id": None,
+           "text": text, "ts": time.time()}
+    chat = SESSION_CHAT.setdefault(s.id, [])
+    chat.append(msg)
+    if len(chat) > 100:
+        chat.pop(0)
+    return msg
+
+async def _broadcast_chat(s: Session, msg: dict):
+    for w in list(SESSION_WS.get(s.id, ())):
+        try:
+            await w.send_json({"type": "chat", "message": msg})
+        except Exception:
+            pass
+
+async def _queue_season(s: Session, show, season, from_episode=None) -> int:
+    """Queue the episodes of a show season, in order.
+
+    Episodes <= `from_episode` are skipped (that is the one playing / already
+    watched), and anything already in the queue or currently playing is
+    skipped by id, so re-clicking is harmless. Returns how many were added.
+    """
+    show = (show or "").strip()
+    if not show or season is None:
+        return 0
+    try:
+        season = int(season)
+    except (TypeError, ValueError):
+        return 0
+    lib = await get_library_async()
+    q = show.lower()
+    match = (next((sh for sh in lib["shows"] if sh["title"].lower() == q), None)
+             or next((sh for sh in lib["shows"] if sh["title"].lower().startswith(q)), None)
+             or next((sh for sh in lib["shows"] if q in sh["title"].lower()), None))
+    if match is None:
+        return 0
+    eps = (match.get("seasons", {}) or {}).get(str(season)) or []
+    try:
+        frm = int(from_episode) if from_episode is not None else None
+    except (TypeError, ValueError):
+        frm = None
+    have = {s.item.get("id")} | {x["item"].get("id") for x in s.queue}
+    added = 0
+    for e in sorted(eps, key=lambda e: e.get("episode", 0)):
+        if frm is not None and (e.get("episode") or 0) <= frm:
+            continue
+        if e.get("id") in have:
+            continue
+        s.queue.append({"item": e, "show_title": match["title"],
+                        "season": e.get("season"), "episode": e.get("episode")})
+        have.add(e.get("id"))
+        added += 1
+    return added
+
+def _carry_selection(s: Session, item, p):
+    """Carry the host's audio/subtitle pick into the next queued episode when
+    it still resolves there (a sidecar `ext:0` usually does; track ordinals
+    may not) — otherwise fall back to defaults."""
+    if not (0 <= s.audio_track < len(p.get("audio_tracks", []))):
+        s.audio_track = 0
+    ch = s.sub_choice
+    ok = True
+    if isinstance(ch, dict):
+        kind = ch.get("kind")
+        try:
+            if kind == "ext":
+                ok = 0 <= int(ch.get("idx", -1)) < len(item.get("subs") or [])
+            elif kind == "text":
+                n = int(ch.get("ord", -1))
+                ok = 0 <= n < len(p.get("sub_tracks", [])) and p["sub_tracks"][n].get("is_text")
+            elif kind == "burn":
+                n = int(ch.get("ord", -1))
+                ok = 0 <= n < len(p.get("sub_tracks", [])) and p["sub_tracks"][n].get("is_image")
+            else:
+                ok = False
+        except (TypeError, ValueError):
+            ok = False
+    if not ok:
+        s.sub_choice = "off"
+
+def _wipe_hls_dir(s: Session):
+    d = _hls_session_dir(s.id)
+    for old in d.glob("seg*.ts"):
+        try:
+            old.unlink()
+        except Exception:
+            pass
+    try:
+        (d / "index.m3u8").unlink()
+    except Exception:
+        pass
+
+async def _advance_session(s: Session) -> bool:
+    """Play the NEXT queued item IN PLACE (same session id, link and chat).
+
+    This is the binge core: at the end of an episode the head of the queue is
+    swapped in without a new /play, so nobody has to re-open a link. Returns
+    True when the session moved to a new item.
+    """
+    if getattr(s, "advancing", False) or not s.queue:
+        return False
+    s.advancing = True
+    prev_state = s.state
+    try:
+        # Claim the head FIRST: probe_media awaits (to_thread), and a
+        # concurrent queue_clear/queue_remove during that window could empty
+        # the list out from under us (IndexError) or swap the head.
+        nxt = s.queue.pop(0)
+        item = nxt["item"]
+        if not Path(item.get("file", "")).is_file():
+            # file vanished (NAS hiccup / renamed): drop this entry; the
+            # watchdog tick will try the next one. Broadcast so viewers see
+            # the queue shorten instead of a stale rail.
+            save_sessions()
+            await broadcast(s)
+            return False
+        p = await asyncio.to_thread(probe_media, item["file"])   # blocking ffprobe
+        stop_hls_runner(s)
+        _wipe_hls_dir(s)
+        s.item = item
+        s.show_title = nxt.get("show_title")
+        s.season = nxt.get("season")
+        s.episode = nxt.get("episode")
+        s.delivery = p["delivery"]
+        s.copy_video = p["copy_video"]
+        s.copy_audio = p["copy_audio"]
+        s.duration = p["duration"]
+        s.audio_tracks = p.get("audio_tracks", [])
+        s.sub_tracks = p.get("sub_tracks", [])
+        _carry_selection(s, item, p)
+        s.track_gen += 1        # invalidates client track UI + HLS segments
+        s.burn_gen = -1
+        s.hls_base = 0.0        # fresh encode from THIS file's origin
+        s.hls_gen_at = 0.0
+        s.hls_proc = None
+        s.media_gen += 1        # the client's "media changed" signal
+        s.offset = 0.0
+        s.last_activity = time.time()
+        if prev_state == "playing" and s.clients() > 0:
+            s.state = "playing"     # binge: the next episode continues by itself
+            s.started_at = time.time()
+        else:
+            # Nothing was playing (waiting/paused) or nobody is watching:
+            # land on the new episode but let the host hit play.
+            s.state = "waiting" if prev_state == "waiting" else "paused"
+            s.started_at = 0.0
+        if s.delivery != "direct":
+            ensure_hls_runner(s, 0.0)
+        save_sessions()
+        await broadcast(s)
+        await _broadcast_chat(s, _sys_msg(
+            s, f"⏭ Now playing: {_label(item, s.show_title, s.season, s.episode)}"))
+        if s.delivery != "direct":
+            asyncio.create_task(_rebuild_watchdog(s.id, s.track_gen))
+        return True
+    finally:
+        s.advancing = False
+
+def _ensure_queue_watchdog(s: Session):
+    """Start the per-session auto-advance task once (idempotent)."""
+    t = getattr(s, "qwd_task", None)
+    if t is None or t.done():
+        s.qwd_task = asyncio.create_task(_queue_watchdog(s.id))
+
+def _queue_hint(s: Session) -> dict | None:
+    """What 'queue season' would add right now, for the rail button label.
+
+    Prefers the rest of the CURRENT season; once that is exhausted (or fully
+    queued) it offers the NEXT season that has episodes, so seasons can be
+    chained back to back. Reads the warm library cache only — never blocks;
+    None (button hidden) while the cache is cold or for movies.
+    """
+    if not getattr(s, "show_title", None):
+        return None
+    with _LIB_LOCK:
+        lib = _LIBRARY["data"]
+    if not lib:
+        return None
+    q = s.show_title.lower()
+    show = (next((sh for sh in lib["shows"] if sh["title"].lower() == q), None)
+            or next((sh for sh in lib["shows"] if sh["title"].lower().startswith(q)), None)
+            or next((sh for sh in lib["shows"] if q in sh["title"].lower()), None))
+    if show is None:
+        return None
+    seasons = show.get("seasons", {}) or {}
+    have = {s.item.get("id")} | {x["item"].get("id") for x in getattr(s, "queue", [])}
+
+    def count(season, frm):
+        eps = seasons.get(str(season)) or []
+        return sum(1 for e in eps
+                   if (frm is None or (e.get("episode") or 0) > frm) and e.get("id") not in have)
+
+    if s.season is not None:
+        n = count(s.season, s.episode)
+        if n:
+            return {"season": int(s.season), "count": n, "from_episode": s.episode}
+    for sn in sorted(int(k) for k in seasons.keys() if str(k).isdigit()):
+        if s.season is not None and sn <= int(s.season):
+            continue
+        n = count(sn, None)
+        if n:
+            return {"season": sn, "count": n, "from_episode": None}
+    return None
+
+async def _queue_watchdog(sid: str):
+    """Binge auto-advance: when the current episode ends, play the next one.
+
+    Runs only while a queue exists; the sweeper acts as a slow fallback (it
+    used to auto-END any session reaching its end — that would have killed a
+    binge mid-season). Per-iteration try/except: a transient failure (NAS
+    hiccup during probe) must not silently kill auto-advance for the session.
+    """
+    while True:
+        await asyncio.sleep(2)
+        s = SESSIONS.get(sid)
+        if s is None or not s.queue:
+            return
+        try:
+            if s.state == "playing" and s.duration > 0 and s.progress() >= s.duration - 0.5:
+                await _advance_session(s)
+        except Exception as e:
+            print(f"[watchparty] queue watchdog error: {e}")
+
 async def _rebuild_watchdog(sid: str, gen: int, max_seconds: float = 900.0):
     """Broadcast state while the encoder catches up to the shared position.
 
@@ -717,7 +984,12 @@ async def sweeper():
             if s is None:
                 continue
             if s.duration > 0 and s.state in ("playing", "paused") and s.progress() >= s.duration - 0.5:
-                await _end_session(s)
+                if s.queue:
+                    # binge: the next episode continues the session instead of
+                    # ending it (auto-end here would kill a season mid-binge)
+                    await _advance_session(s)
+                else:
+                    await _end_session(s)
                 changed = True
             elif not SESSION_WS.get(sid) and now - s.last_activity > 12 * 3600:
                 stop_hls_runner(s)
@@ -1234,7 +1506,7 @@ async def api_chat(sid: str, t: str | None = None):
 
 @app.post("/api/dev/session")
 async def dev_session(title: str, season: int | None = None, episode: int | None = None,
-                      t: str | None = None):
+                      binge: bool = False, t: str | None = None):
     # belt & suspenders: env gate for accidental prod runs, token gate so even
     # a misconfigured instance can't be used to mint sessions by strangers
     if os.environ.get("WATCHPARTY_DEV") != "1" or not _auth_ok(t):
@@ -1244,6 +1516,9 @@ async def dev_session(title: str, season: int | None = None, episode: int | None
         raise HTTPException(404, f"not found: {title}")
     s = await asyncio.to_thread(Session, item, show, sn, ep)
     SESSIONS[s.id] = s
+    if show and binge and sn is not None and ep is not None:
+        if await _queue_season(s, show, sn, ep):
+            _ensure_queue_watchdog(s)
     save_sessions()
     out = s.to_dict()
     out["host_token"] = s.host_token   # dev-only: lets tests build host links
@@ -1307,7 +1582,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             # marked unchanged. Setting changed=False and falling through ran
             # the real handler anyway — a viewer could pause/seek EVERYONE, and
             # {"t":"end"} closed the whole party while showing only a "denied".
-            if not _host_now() and t in ("play", "pause", "seek", "end", "track"):
+            if not _host_now() and t in ("play", "pause", "seek", "end", "track",
+                                          "queue_add", "queue_clear", "queue_next", "queue_remove"):
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
             changed = True
@@ -1380,6 +1656,52 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                         await broadcast(s)
                         save_sessions()
                     changed = False
+            elif t == "queue_add":
+                # Host queues a whole season (binge). Episodes after
+                # `from_episode` only when given; the currently-playing
+                # episode and anything already queued are skipped.
+                if not _host_now():
+                    changed = False
+                else:
+                    added = await _queue_season(s, data.get("show") or "",
+                                                data.get("season"), data.get("from_episode"))
+                    if added:
+                        _ensure_queue_watchdog(s)
+                        await broadcast(s)
+                        save_sessions()
+                        first = s.queue[0] if s.queue else None
+                        tail = f", next up S{int(first['season']):02d}E{int(first['episode']):02d}" if first and first.get("episode") else ""
+                        await _broadcast_chat(s, _sys_msg(
+                            s, f"📺 Host queued {added} episode(s) of {data.get('show')} — they'll play back-to-back{tail}."))
+                    else:
+                        await ws.send_json({"type": "denied", "why": "queue"})
+                    changed = False
+            elif t == "queue_remove":
+                if not _host_now():
+                    changed = False
+                else:
+                    try:
+                        idx = int(data.get("idx", -1))
+                    except (TypeError, ValueError):
+                        idx = -1
+                    if 0 <= idx < len(s.queue):
+                        s.queue.pop(idx)
+                        changed = True
+                    else:
+                        changed = False
+            elif t == "queue_clear":
+                if _host_now() and s.queue:
+                    s.queue.clear()
+                    changed = True
+                else:
+                    changed = False
+            elif t == "queue_next":
+                # Host jumps to the next queued episode now (skip button).
+                if _host_now() and s.queue:
+                    await _advance_session(s)   # broadcasts + saves itself
+                else:
+                    await ws.send_json({"type": "denied", "why": "queue"})
+                changed = False
             elif t == "play":
                 off = data.get("offset")
                 if off is not None:
@@ -1518,8 +1840,11 @@ def _fmt_ts(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 @bot.tree.command(name="play", description="Start a watch party for a movie or TV episode")
-@app_commands.describe(title="Movie title, or show title", season="Season number (TV shows)", episode="Episode number (TV shows)")
-async def play(interaction: discord.Interaction, title: str, season: int | None = None, episode: int | None = None):
+@app_commands.describe(title="Movie title, or show title", season="Season number (TV shows)",
+                       episode="Episode number (TV shows)",
+                       binge="Queue the rest of the season so episodes play back-to-back (default: on for TV)")
+async def play(interaction: discord.Interaction, title: str, season: int | None = None,
+               episode: int | None = None, binge: bool = True):
     # Acknowledge IMMEDIATELY — Discord kills an un-acked interaction at 3s, and
     # library lookup + ffprobe were both running synchronously on the event loop.
     await interaction.response.defer(ephemeral=False)
@@ -1535,19 +1860,29 @@ async def play(interaction: discord.Interaction, title: str, season: int | None 
     SESSIONS[s.id] = s
     s.channel_id = interaction.channel_id
     s.host_user = interaction.user.id
+    # Binge mode: queue the rest of the season so the party auto-continues
+    # into the next episode (same link, same chat — no new request needed).
+    queued = 0
+    if show and binge and sn is not None and ep is not None:
+        queued = await _queue_season(s, show, sn, ep)
+        if queued:
+            _ensure_queue_watchdog(s)
     save_sessions()
     label = item["title"]
     if show:
         label = f"{show} — S{sn:02d}E{ep:02d} {item['title']}"
     viewer_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "")
     host_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "") + f"&h={s.host_token}"
+    desc = (
+        f"Everyone opens the link below in a browser — playback follows the **host**.\n"
+        f"Only the host can play/pause/seek (or use `/pause` `/resume` `/seek`).\n\n"
+        f"🔗 [Open the watch party (viewer)]({viewer_link})"
+    )
+    if queued:
+        desc += f"\n\n📺 **Binge mode:** {queued} more episode(s) queued — they play automatically."
     embed = discord.Embed(
         title=f"🎬 {label}",
-        description=(
-            f"Everyone opens the link below in a browser — playback follows the **host**.\n"
-            f"Only the host can play/pause/seek (or use `/pause` `/resume` `/seek`).\n\n"
-            f"🔗 [Open the watch party (viewer)]({viewer_link})"
-        ),
+        description=desc,
         color=0x5865F2,
     )
     if item.get("poster"):
@@ -1823,6 +2158,11 @@ async def status(interaction: discord.Interaction):
         if ordn is not None and ordn < len(s.sub_tracks):
             burn = " (burned in)" if s.sub_choice.get("kind") == "burn" else ""
             extra += f"\n💬 {s.sub_tracks[ordn]['label']}{burn}"
+    if s.queue:
+        nxt = s.queue[0]
+        extra += f"\n📺 up next: {len(s.queue)} episode(s) queued"
+        if nxt.get("episode"):
+            extra += f" (S{int(nxt['season']):02d}E{int(nxt['episode']):02d})"
     await interaction.response.send_message(
         f"{state_icon} **{s.item['title']}**{mode} — {_fmt_ts(s.progress())} / {_fmt_ts(s.duration)} · {s.clients()} watching · end with /end{extra}"
     )
@@ -1864,6 +2204,10 @@ def _parse_ts(ts: str) -> float | None:
 async def main():
     import uvicorn
     load_sessions()
+    # Restored binges must keep auto-advancing after a restart.
+    for s in SESSIONS.values():
+        if s.queue:
+            _ensure_queue_watchdog(s)
     # Preload the persisted library cache so the FIRST /play is instant.
     # Runs in a thread: a cold NAS must never delay the web/bot coming up.
     asyncio.create_task(asyncio.to_thread(ensure_library_loaded))

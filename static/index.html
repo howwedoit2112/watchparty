@@ -8,7 +8,7 @@
   :root { --bg:#0b0d12; --panel:#141824; --accent:#5865F2; --ok:#3ba55d; --warn:#f0b232; --text:#e6e9f0; --dim:#8b93a7; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; }
-  .wrap { width:100%; max-width:1100px; padding:18px; }
+  .wrap { width:100%; max-width:1440px; padding:18px; }
   header { display:flex; align-items:center; gap:14px; margin-bottom:14px; flex-wrap:wrap; }
   .poster { width:56px; height:80px; object-fit:cover; border-radius:6px; box-shadow:0 4px 18px rgba(0,0,0,.5); }
   .title { font-size:20px; font-weight:700; }
@@ -73,6 +73,35 @@
   .viewer-chip.me { background:#232b44; border-color:var(--accent); }
   .viewer-chip .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .viewer-chip .you { color:var(--dim); font-weight:600; }
+  /* Layout: main column (player + chat) with the up-next rail on the right */
+  .cols { display:flex; gap:16px; align-items:flex-start; width:100%; }
+  .main-col { flex:1 1 auto; min-width:0; }
+  .rail { flex:0 0 300px; width:300px; display:flex; flex-direction:column; gap:12px; }
+  @media (max-width: 1000px) { .cols { flex-direction:column; } .rail { width:100%; flex:none; } }
+  .rail-box { background:var(--panel); border:1px solid #232a3a; border-radius:10px; overflow:hidden; }
+  .rail-head { padding:8px 14px; font-size:12px; font-weight:700; color:var(--dim); text-transform:uppercase; letter-spacing:.04em; border-bottom:1px solid #232a3a; background:#111520; }
+  .rail-cnt { color:var(--text); }
+  .rail-now { display:flex; gap:10px; padding:10px 14px 4px; }
+  .rail-poster { width:56px; height:80px; object-fit:cover; border-radius:6px; flex:0 0 auto; }
+  .rail-show { color:var(--dim); font-size:12px; font-weight:600; }
+  .rail-title { font-size:13px; font-weight:700; line-height:1.35; margin-top:2px; word-break:break-word; }
+  .rail-bar { height:5px; background:#0b0d12; border-radius:999px; margin:8px 14px 4px; overflow:hidden; }
+  .rail-fill { height:100%; width:0%; background:var(--accent); transition:width .4s linear; }
+  .rail-times { display:flex; justify-content:space-between; padding:0 14px 8px; color:var(--dim); font-size:11px; }
+  .rail-state { padding:0 14px 10px; font-size:12px; color:var(--dim); }
+  .rail-list { max-height:380px; overflow-y:auto; padding:4px 0; }
+  .rail-item { display:flex; align-items:center; gap:8px; padding:7px 14px; font-size:13px; border-top:1px solid #1b2133; }
+  .rail-item:first-child { border-top:none; }
+  .rail-item .idx { color:var(--dim); font-size:11px; width:20px; flex:0 0 auto; text-align:right; }
+  .rail-item .nm2 { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .rail-item.next { background:#171c2e; }
+  .rail-item .tag { font-size:10px; color:var(--accent); font-weight:700; letter-spacing:.04em; }
+  .rail-item .rail-x { background:none; border:none; color:var(--dim); cursor:pointer; font-size:12px; padding:2px 4px; }
+  .rail-item .rail-x:hover { color:#ff6b6b; }
+  .rail-empty { padding:10px 14px; color:var(--dim); font-size:12px; line-height:1.45; }
+  .rail-actions { display:flex; flex-direction:column; gap:8px; padding:10px 14px; border-top:1px solid #232a3a; background:#111520; }
+  .rail-btn { width:100%; text-align:center; }
+  .chat-msg.sys { color:var(--dim); font-style:italic; font-size:12px; text-align:center; }
 </style>
 </head>
 <body>
@@ -86,6 +115,9 @@
     <span id="state" class="pill waiting">⏳ waiting</span>
     <span id="sync" class="sync">sync: —</span>
   </header>
+
+  <div class="cols">
+  <div class="main-col">
 
   <div class="stage" id="stage">
     <video id="video" controls playsinline preload="auto"></video>
@@ -136,6 +168,35 @@
       <button type="submit" class="btn ghost chat-send">Send</button>
     </form>
   </div>
+
+  </div><!-- /main-col -->
+
+  <!-- Up-next rail: now playing + the binge queue (vertical box on the right) -->
+  <aside class="rail" id="rail">
+    <div class="rail-box">
+      <div class="rail-head">▶ Now playing</div>
+      <div class="rail-now">
+        <img id="railPoster" class="rail-poster" alt="" style="display:none">
+        <div style="min-width:0">
+          <div class="rail-show" id="railShow">—</div>
+          <div class="rail-title" id="railTitle">—</div>
+        </div>
+      </div>
+      <div class="rail-bar"><div id="railFill" class="rail-fill"></div></div>
+      <div class="rail-times"><span id="railTime">0:00</span><span id="railDur">0:00</span></div>
+      <div class="rail-state" id="railState"></div>
+    </div>
+    <div class="rail-box">
+      <div class="rail-head">📺 Up next <span class="rail-cnt" id="railCount"></span></div>
+      <div class="rail-list" id="railList"><div class="rail-empty">Nothing queued yet.</div></div>
+      <div class="rail-actions" id="railActions" style="display:none">
+        <button class="btn ghost rail-btn" id="addSeasonBtn" style="display:none"></button>
+        <button class="btn ghost rail-btn" id="skipNextBtn">⏭ Skip to next</button>
+        <button class="btn ghost rail-btn" id="clearQueueBtn">✕ Clear queue</button>
+      </div>
+    </div>
+  </aside>
+  </div><!-- /cols -->
 
   <div id="err" class="err"></div>
 </div>
@@ -239,7 +300,9 @@ function expectedAbsolute(s){
 function setSource(sid_, stream, offset){
   // stream is /api/stream/{sid} (direct) or /api/hls/{sid}/index.m3u8 (HLS)
   const isHls = stream.includes('/hls/');
-  const key = isHls ? (stream + '|') : (stream + '|0');
+  // media_gen in the key: a binge advance reuses the SAME url for the next
+  // episode, so the counter is the only thing that makes the reload happen
+  const key = stream + '|' + ((session && session.media_gen) || 0);
   if (srcKey === key) return false;
   srcKey = key;
   // Playlist segment 0 corresponds to media time hls_base (the encode origin).
@@ -274,7 +337,12 @@ function setSource(sid_, stream, offset){
         }
       },
     });
-    hls.loadSource(stream + (tok ? '?t=' + encodeURIComponent(tok) : ''));
+    // mg= busts the manifest URL per episode: the HLS path is the SAME URL
+    // across a binge advance, and the playlist response carries no cache
+    // headers — without this the browser can serve the previous episode's
+    // playlist from its heuristic cache.
+    const mgQ = 'mg=' + ((session && session.media_gen) || 0);
+    hls.loadSource(stream + (tok ? '?t=' + encodeURIComponent(tok) + '&' + mgQ : '?' + mgQ));
     hls.attachMedia(video);
     // growing playlist (no ENDLIST yet) is treated as LIVE by hls.js, which
     // starts at the live edge — pin the start to our target position instead
@@ -291,7 +359,10 @@ function setSource(sid_, stream, offset){
   } else {
     const q = [];
     if (tok) q.push('t=' + encodeURIComponent(tok));
-    video.src = stream + (q.length ? '?' + q.join('&') : '');
+    // mg busts the URL on a binge advance: setting the SAME src again may be
+    // optimized to a no-op, and the video element would keep the old episode
+    q.push('mg=' + ((session && session.media_gen) || 0));
+    video.src = stream + '?' + q.join('&');
   }
   // rebuild subtitle tracks (track elements are wiped when src changes).
   // Which track is ACTIVE is decided in applySubChoice() — not hardcoded here,
@@ -596,8 +667,18 @@ function applyState(s, force){
   session.offset = s.offset;
   session.hls_base = s.hls_base !== undefined ? s.hls_base : session.hls_base;
   if (s.started_wall !== undefined) { session.started_wall = s.started_wall; }
+  // media identity (a binge advance swaps these; the rail + header read them
+  // off the global session between broadcasts)
+  if (s.title !== undefined) session.title = s.title;
+  if (s.show !== undefined) session.show = s.show;
+  if (s.season !== undefined) session.season = s.season;
+  if (s.episode !== undefined) session.episode = s.episode;
+  if (s.duration !== undefined) session.duration = s.duration;
   stateEl.className = 'pill ' + s.state;
   stateEl.textContent = s.state==='playing' ? '▶ playing' : s.state==='paused' ? '⏸ paused' : s.state==='ended' ? '🏁 ended' : '⏳ waiting';
+  // rail first: it must render even in the ended / waiting / frontier-wait
+  // early returns below
+  renderRail(s);
 
   if (s.state === 'ended') {
     stopAllTimers();   // ended = nothing left to poll or correct
@@ -641,8 +722,22 @@ function applyState(s, force){
   }
   if (s.track_gen !== undefined) session.track_gen = s.track_gen;
   if (s.encoded_end !== undefined) session.encoded_end = s.encoded_end;
+  // BINGE: the server swapped in the next queued episode — same session id and
+  // same stream URL, so media_gen is the only signal. Refresh the header (it
+  // otherwise only updates on hello) and treat it as a full source rebuild.
+  const mediaChanged = s.media_gen !== undefined && session.media_gen !== undefined &&
+                       s.media_gen !== session.media_gen;
+  if (s.media_gen !== undefined) session.media_gen = s.media_gen;
+  if (mediaChanged) {
+    const lbl2 = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
+    titleEl.textContent = lbl2;
+    ovTitle.textContent = '🎬 ' + lbl2;
+    metaEl.textContent = (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
+    if (s.poster) { posterEl.src = s.poster + authQ + '&mg=' + s.media_gen; posterEl.style.display='block'; }
+    session.holdLabel = '⏳ loading next episode…';
+  }
   const useHls = s.delivery !== 'direct';
-  if (trkChanged) {
+  if (trkChanged || mediaChanged) {
     // server-side streams changed (audio/index/burned subs) -> full reload.
     // Hold off auto-seek while the server re-encodes from the ORIGIN: seeking
     // now would restart the encoder at our position and move the timeline
@@ -658,12 +753,13 @@ function applyState(s, force){
     // mute; it is cleared when the drift loop's hold releases.
     session.gestureMuted = true;
   }
-  if (useHls && (force || jumped || reencoded || trkChanged || !srcKey)) {
+  if ((useHls && (force || jumped || reencoded || trkChanged || mediaChanged || !srcKey))) {
     // resume at the LIVE position, not the stale play/seek anchor
     const resumeAt = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
     setSource(s.id, s.stream, resumeAt);
-  } else if (!srcKey) {
-    setSource(s.id, s.stream, 0);
+  } else if (!srcKey || mediaChanged) {
+    const resumeAt = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
+    setSource(s.id, s.stream, mediaChanged ? resumeAt : 0);
   }
   // subtitles: own pick if the viewer overrode the party choice, else the host's
   applySubChoice(activeSubChoice());
@@ -866,6 +962,7 @@ function startDriftLoop(){
   driftTimer = setInterval(() => {
     // keep the clock-skew estimate fresh (cheap, every 5th tick)
     if (ws && ws.readyState===1 && (Date.now()/1000) % 10 < 2) send({t:'ping'});
+    railTick();   // rail progress moves between broadcasts
     if (!session || session.state !== 'playing') return;
     // NOTE: no `video.paused` early-return here. The catch-up path deliberately
     // pauses to avoid playing the wrong footage, so bailing out on paused would
@@ -878,7 +975,8 @@ function startDriftLoop(){
     // past what ffmpeg has written, and waiting on video.buffered would deadlock
     // (hls.js buffers lazily near the playhead, so it never reaches the target).
     if (useHlsStream(session) && frontier < expectedAbsolute(session) - 1) {
-      bufferState.textContent = rebuilding ? '⏳ switching tracks…' : '⏳ encoder catching up…';
+      bufferState.textContent = rebuilding ? '⏳ switching tracks…'
+                                : (session.holdLabel || '⏳ encoder catching up…');
       if (rebuilding) { syncEl.textContent = 'sync: rebuilding'; syncEl.className = 'sync fix'; }
       // Mute gestures for the whole catch-up (also covers a fresh play/skip that
       // lands ahead of the encoder), so local churn never rewrites the party clock.
@@ -886,6 +984,7 @@ function startDriftLoop(){
       if (!video.paused) { beginApply(); try { video.pause(); } catch(e){} endApply(); }
       return;
     }
+    if (session.holdLabel) { session.holdLabel = null; bufferState.textContent = ''; }
     if (rebuilding) { session.trkHoldUntil = 0; }
     session.gestureMuted = false;   // frontier reached: local gestures are meaningful again
     if (video.readyState < 2) { bufferState.textContent = '⏳ buffering…'; return; }
@@ -926,6 +1025,12 @@ function startDriftLoop(){
       session.offset = s.offset;
       session.duration = s.duration;
       if (s.started_wall !== undefined) session.started_wall = s.started_wall;
+      // a missed state broadcast must not leave the rail/header stale: if the
+      // poll shows a newer media_gen, route it through applyState (it triggers
+      // the same reload path as the broadcast would have)
+      if (s.media_gen !== undefined && session.media_gen !== undefined && s.media_gen !== session.media_gen) {
+        applyState(s, false);
+      }
     }).catch(()=>{});
   }, 2000);
 }
@@ -1062,6 +1167,96 @@ function renderViewers(viewers, count){
   });
 }
 
+// ---- up-next rail (right column): now playing + binge queue -----------------
+// Read-only for viewers; the host gets the queue controls (queue a season,
+// skip to next, remove, clear). The server drives everything — this only
+// renders `session.queue` / `session.queue_hint` from state broadcasts.
+function renderRail(s){
+  if (!s) return;
+  if (s.queue_hint !== undefined) session.queue_hint = s.queue_hint;
+  const show = s.show, sn = s.season, ep = s.episode;
+  document.getElementById('railShow').textContent = show ? show : '🎬 Movie';
+  document.getElementById('railTitle').textContent =
+    (show && sn && ep) ? `S${String(sn).padStart(2,'0')}E${String(ep).padStart(2,'0')} ${s.title}` : (s.title || '—');
+  const rp = document.getElementById('railPoster');
+  if (s.poster) { rp.src = s.poster + authQ; rp.style.display = 'block'; }
+  else { rp.style.display = 'none'; }
+  const st = {playing:'▶ playing', paused:'⏸ paused', waiting:'⏳ waiting', ended:'🏁 ended'}[s.state] || s.state;
+  document.getElementById('railState').textContent = st + (s.clients !== undefined ? ` · ${s.clients} watching` : '');
+  document.getElementById('railDur').textContent = fmt(s.duration || 0);
+  railTick();
+
+  const list = document.getElementById('railList');
+  const q = s.queue || [];
+  document.getElementById('railCount').textContent = q.length ? `· ${q.length}` : '';
+  list.innerHTML = '';
+  if (!q.length) {
+    const e = document.createElement('div');
+    e.className = 'rail-empty';
+    e.textContent = amHost
+      ? (session.queue_hint ? 'Nothing queued — use the button below to line up the rest of this season.' : 'Nothing queued. The party ends when this ends.')
+      : 'Nothing queued. Episodes will play back-to-back if the host lines up a season.';
+    list.appendChild(e);
+  } else {
+    q.forEach((it, i) => {
+      const row = document.createElement('div');
+      row.className = 'rail-item' + (i === 0 ? ' next' : '');
+      const idx = document.createElement('span');
+      idx.className = 'idx';
+      idx.textContent = String(i + 1);
+      const nm = document.createElement('span');
+      nm.className = 'nm2';
+      nm.textContent = (it.show && it.season && it.episode)
+        ? `S${String(it.season).padStart(2,'0')}E${String(it.episode).padStart(2,'0')} ${it.title || ''}`
+        : (it.title || '—');
+      row.appendChild(idx);
+      row.appendChild(nm);
+      if (i === 0) {
+        const tag = document.createElement('span');
+        tag.className = 'tag';
+        tag.textContent = 'NEXT';
+        row.appendChild(tag);
+      }
+      if (amHost) {
+        const x = document.createElement('button');
+        x.className = 'rail-x';
+        x.textContent = '✕';
+        x.title = 'Remove from queue';
+        x.onclick = () => send({t:'queue_remove', idx: i});
+        row.appendChild(x);
+      }
+      list.appendChild(row);
+    });
+  }
+  const acts = document.getElementById('railActions');
+  const addBtn = document.getElementById('addSeasonBtn');
+  const hint = session.queue_hint;
+  if (amHost && hint) {
+    addBtn.style.display = 'inline-block';
+    addBtn.textContent = `➕ Queue Season ${hint.season} (${hint.count} episode${hint.count === 1 ? '' : 's'})`;
+    addBtn.onclick = () => send({t:'queue_add', show: session.show, season: hint.season, from_episode: hint.from_episode});
+  } else {
+    addBtn.style.display = 'none';
+  }
+  document.getElementById('skipNextBtn').style.display = (amHost && q.length) ? 'inline-block' : 'none';
+  document.getElementById('clearQueueBtn').style.display = (amHost && q.length) ? 'inline-block' : 'none';
+  acts.style.display = (amHost && (hint || q.length)) ? 'flex' : 'none';
+}
+document.getElementById('skipNextBtn').onclick = () => { if (confirm('Skip to the next queued episode for everyone?')) send({t:'queue_next'}); };
+document.getElementById('clearQueueBtn').onclick = () => { if (confirm('Remove everything from the queue?')) send({t:'queue_clear'}); };
+
+function railTick(){
+  // progress bar: updated every drift tick so it moves between broadcasts
+  if (!session) return;
+  const dur = session.duration || 0;
+  const pos = session.state === 'playing' ? expectedAbsolute(session)
+            : (session.offset || 0);
+  const fill = document.getElementById('railFill');
+  if (fill) fill.style.width = dur > 0 ? Math.min(100, Math.max(0, pos / dur * 100)) + '%' : '0%';
+  const t = document.getElementById('railTime');
+  if (t) t.textContent = fmt(Math.max(0, pos));
+}
+
 function timeStr(ts){
   const d = new Date(ts * 1000);
   return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
@@ -1070,6 +1265,19 @@ function timeStr(ts){
 function appendChatMsg(msg, scroll=true){
   const el = document.createElement('div');
   el.className = 'chat-msg';
+  if (msg.from === 'system') {
+    // server line (bing advices, episode changes) — centered, non-interactive
+    el.className = 'chat-msg sys';
+    const text = document.createElement('span');
+    text.textContent = msg.text;
+    el.appendChild(text);
+    chatMessages.appendChild(el);
+    while (chatMessages.children.length > 200) {
+      chatMessages.removeChild(chatMessages.firstChild);
+    }
+    if (scroll) chatMessages.scrollTop = chatMessages.scrollHeight;
+    return;
+  }
   const who = document.createElement('span');
   who.className = 'who';
   // Host gets a crown, viewers get their nickname (or "Viewer N")

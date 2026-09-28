@@ -155,6 +155,12 @@ def unit_checks():
         item={"title": "t", "file": "-", "subs": []},
     ).items():
         setattr(s, k, v)
+    # binge-queue fields (Session built via __new__ skips __init__). to_dict()
+    # must survive this case — it is the serializer behind every broadcast.
+    s.queue = []
+    s.media_gen = 0
+    s.advancing = False
+    s.qwd_task = None
     wp.SESSION_CHAT["zzz12345"] = [{"hello": 1}]
     wp.SESSION_WS["zzz12345"] = set()
     asyncio.run(wp._end_session(s))

@@ -18,6 +18,9 @@ the web app** and must work for a friend who has never typed a slash command:
 - **Audio track selection** — host-only (changing it re-encodes the shared stream)
 - **Subtitles** — the host's pick (dropdown in the player, no slash commands)
   applies to **everyone**; each viewer can still override locally
+- **Binge queue** — a right-hand "Now playing / Up next" rail; the host can line
+  up a whole season with one click, and episodes play back-to-back (no new
+  request per episode — the session, link and chat stay put)
 - **Party chat** — below the player
 - **Re-sync** — one click when a device drifts
 
@@ -42,6 +45,31 @@ never a requirement for watching.
 - **Host model**: whoever ran `/play` gets a private link with `&h=<token>`;
   the channel embed is a viewer link. Host gestures steer the party clock;
   viewer gestures are local-only (server sends `{type:'denied'}` on ws moves).
+
+## Binge queue (season queue + auto-advance)
+
+- The rail on the right shows **Now playing** (episode, progress, state) and
+  **Up next** (the numbered queue). It is read-only for viewers; the host gets
+  the controls: **➕ Queue Season N**, **⏭ Skip to next**, **✕ Clear queue**,
+  plus a per-item ✕ to remove one entry.
+- `/play` on a TV episode queues the **rest of the season automatically**
+  (`binge:false` opts out). `POST /api/dev/session?...&binge=1` does the same
+  in dev. The in-app button (`queue_add`) fills either the remainder of the
+  current season or the NEXT season once this one is exhausted, so seasons can
+  be chained back to back.
+- When the current episode reaches its end the server swaps the next queued
+  item **in place**: same session id, same link, same chat, `media_gen` bumps
+  (the client's "media changed" signal — the HLS URL is identical across
+  episodes, so the counter is what makes the reload happen; the manifest URL
+  is also busted with `mg=`). A system chat line announces each episode change.
+- If nobody is connected the queue still advances (session parks on the new
+  episode as `paused`); if the session was `waiting` it stays `waiting`.
+  The audio/subtitle pick carries over when it still resolves on the next
+  episode, else falls back to defaults.
+- The queue + `media_gen` persist in `sessions.json`; a restart re-arms the
+  auto-advance watchdog, and a host `play` resumes the binge.
+- All queue mutations are **host-only** (`queue_add`/`queue_remove`/
+  `queue_clear`/`queue_next` are in the viewer-deny list).
 
 ## Subtitles (host-set, viewer-overridable)
 
@@ -96,6 +124,15 @@ Config (`config.json`, template in `config.example.json`):
   are captured. Needs a running server + an existing session.
 - `scripts/sync_test.py` — protocol-level: resume-from-shared-position,
   multi-client counts, pause offset capture, seek. No browser needed.
+- `tests/queue_check.py` — binge queue protocol: season queue order/idempotence,
+  viewer deny, host add/remove/clear/skip, in-place swap on skip, **auto-advance
+  at end-of-episode**, disk persistence. (Pass the sandbox's `sessions.json`
+  path as the 4th arg when running against a non-default base.)
+- `tests/rail_browser.py` — real browser: the up-next rail layout (right
+  column), now-playing card, queue rows + NEXT tag, host controls, skip →
+  header update, system chat line, progress bar.
+- `tests/subsync_e2e.py` — two real browsers (host + viewer) proving host-set
+  subtitles reach everyone and viewer overrides stay local.
 
 ## Setup (one-time)
 
@@ -148,3 +185,5 @@ The player link uses `base_url` in `config.json`.
 
 `/play`, `/pause`, `/resume`, `/seek`, `/status`, `/end`, `/host`, `/hostlink`,
 `/tracks`, `/audio`, `/subs` (same as the host dropdown — sets for everyone), `/library`.
+`/play` takes `binge` (default on for TV): the rest of the season is queued and
+plays back-to-back — but the queue itself lives in the web app (rail), not here.
