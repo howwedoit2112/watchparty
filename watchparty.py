@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -563,7 +564,10 @@ def load_sessions():
 def _auth_ok(token: str | None) -> bool:
     if not AUTH_TOKEN:
         return True
-    return token is not None and token == AUTH_TOKEN
+    if token is None:
+        return False
+    # constant-time compare: a plain == leaks token bytes via timing
+    return secrets.compare_digest(token, AUTH_TOKEN)
 
 
 # ---------------------------------------------------------------- nickname cookie
@@ -600,14 +604,24 @@ async def _end_session(s: Session):
     if s.state == "playing":
         s.offset = s.progress()
     s.state = "ended"
+    # snapshot peers BEFORE dropping the registry — broadcast() and the close
+    # loop both read SESSION_WS, so popping first made them no-ops: nobody's
+    # player was ever told the session ended ("everyone's player will close
+    # out" silently did nothing).
+    peers = list(SESSION_WS.get(s.id, ()))
     # drop from the registry first so no new request can reach a dead session
     SESSIONS.pop(s.id, None)
     SESSION_WS.pop(s.id, None)
     stop_hls_runner(s)   # kill the ffmpeg writer
     # keep hls segments for ~1h in case viewers reload; sweeper purges later
     save_sessions()
-    await broadcast(s)
-    for ws in list(SESSION_WS.get(s.id, ())):
+    data = {"type": "state", "session": s.to_dict()}
+    for ws in peers:
+        try:
+            await ws.send_json(data)
+        except Exception:
+            pass
+    for ws in peers:
         try:
             await ws.close()
         except Exception:
@@ -847,7 +861,7 @@ def hls_playable_end(s: Session) -> float:
         return s.hls_base
 
 # ---------------------------------------------------------------- fastapi app
-app = FastAPI(title="WatchParty")
+app = FastAPI(title="WatchParty", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
 @app.get("/")
@@ -1116,8 +1130,11 @@ async def api_chat(sid: str, t: str | None = None):
     return JSONResponse({"messages": chat})
 
 @app.post("/api/dev/session")
-async def dev_session(title: str, season: int | None = None, episode: int | None = None):
-    if os.environ.get("WATCHPARTY_DEV") != "1":
+async def dev_session(title: str, season: int | None = None, episode: int | None = None,
+                      t: str | None = None):
+    # belt & suspenders: env gate for accidental prod runs, token gate so even
+    # a misconfigured instance can't be used to mint sessions by strangers
+    if os.environ.get("WATCHPARTY_DEV") != "1" or not _auth_ok(t):
         raise HTTPException(403, "dev endpoint disabled")
     item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
     if item is None:
@@ -1142,7 +1159,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     if not s:
         await ws.close(code=4004)   # session gone/expired
         return
-    is_host = bool(ws.query_params.get("h")) and ws.query_params.get("h") == getattr(s, "host_token", None)
+    is_host = bool(ws.query_params.get("h")) and secrets.compare_digest(ws.query_params.get("h"), getattr(s, "host_token", "") or "")
     # Nickname is auto-applied from the visitor cookie at JOIN time, so early
     # chat messages already carry the right name even before they type it.
     nick = _nick_from_ws(ws)
@@ -1150,26 +1167,38 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     if is_host:
         s.host_ws = ws
     SESSION_WS.setdefault(s.id, set()).add(ws)
+    chat_times: list[float] = []   # per-connection chat rate limiter
     try:
         while True:
             msg = await ws.receive_text()
+            # protocol messages are tiny; cap them so a hostile client cannot
+            # make the server parse/allocate megabytes per frame
+            if len(msg) > 8192:
+                await ws.send_json({"type": "denied", "why": "too_large"})
+                continue
             s.last_activity = time.time()
             try:
                 data = json.loads(msg)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(data, dict):
+                # a JSON string/list/number is not a protocol message
+                continue
             t = data.get("t")
             # HOST-ONLY control: viewers may ping/pong and report duration but
-            # never move the shared clock (join storms bounced everyone before)
+            # never move the shared clock (join storms bounced everyone before).
+            # CRITICAL: the message must be DROPPED here (continue), not merely
+            # marked unchanged. Setting changed=False and falling through ran
+            # the real handler anyway — a viewer could pause/seek EVERYONE, and
+            # {"t":"end"} closed the whole party while showing only a "denied".
             if not is_host and t in ("play", "pause", "seek", "end", "track"):
                 await ws.send_json({"type": "denied", "why": "viewer"})
-                changed = False
-            else:
-                changed = True
+                continue
+            changed = True
             if t == "track":
                 # Host switches audio track and/or subtitles for EVERYONE.
-                # Guarded explicitly: the viewer check above only suppresses the
-                # broadcast, so a mutation here would still land without it.
+                # Viewers never reach this branch (dropped as host-only above);
+                # the inner is_host guard below stays as defense in depth.
                 if not is_host:
                     changed = False
                 else:
@@ -1267,7 +1296,16 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 await ws.send_json({"type": "pong", "server": time.time(), "_t": data.get("_t")})
                 changed = False
             elif t == "chat":
-                # Chat messages are broadcast to everyone, not just host
+                # Chat messages are broadcast to everyone, not just host.
+                # Rate limit: 6 messages per 5s per connection — the token is
+                # shared with every friend, so one client must not be able to
+                # flood the room / the broadcast loop.
+                now = time.time()
+                chat_times[:] = [x for x in chat_times if now - x < 5.0]
+                if len(chat_times) >= 6:
+                    await ws.send_json({"type": "denied", "why": "rate"})
+                    continue
+                chat_times.append(now)
                 text = (data.get("text") or "")[:200].strip()
                 if text:
                     # Prefer the message's own nickname (it may be fresher than
