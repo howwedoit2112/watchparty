@@ -1727,7 +1727,7 @@ async def tracks(interaction: discord.Interaction):
             lines.append(f"  `{i}` {t['label']} ({t['codec']}, {kind})")
     if s.item.get("subs"):
         lines.append(f"\n{len(s.item['subs'])} sidecar subtitle file(s) also available")
-    lines.append("\nSubtitles are per-viewer — everyone picks their own in the player. `/subs` sets the default for new joiners (host only).")
+    lines.append("\nSubtitles: your pick applies to EVERYONE (dropdown or `/subs`); viewers can still override locally in the player.")
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 @bot.tree.command(name="subs", description="Turn subtitles on/off or pick a track (host only)")

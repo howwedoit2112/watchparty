@@ -1,6 +1,6 @@
-"""Headless-Chrome CDP smoke test: verify per-viewer subtitles in the real player.
+"""Headless-Chrome CDP smoke test: verify subtitles in the real player.
 
-Usage: python player_smoke.py <auth_token> [session_id] [cdp_port]
+Usage: python player_smoke.py <auth_token> [session_id] [cdp_port] [base_host]
 The server must be running with an existing session (create one with
 WATCHPARTY_DEV=1 -> POST /api/dev/session?title=...). Requires: websockets.
 
@@ -12,9 +12,10 @@ failure. Pass it explicitly only to target a specific session.
 Checks:
   1. Player page loads; ws hello processed; subSel has options.
   2. Picking 'ext:0' turns on the sidecar .ass <track>; cues populate (247).
-  3. A broadcast re-apply does NOT clobber the viewer's pick.
+  3. A broadcast re-apply does NOT clobber the viewer's own pick.
   4. Native CC-menu flips are captured as the viewer's own choice.
-  5. Party default (server sub_choice) stays 'off' -> per-viewer, not global.
+  5. Viewer pick is local: the server's party sub_choice stays 'off'
+     (hosts set for everyone via the dropdown — see tests/subsync_e2e.py).
 """
 import asyncio, json, subprocess, sys, urllib.request, urllib.error, shutil
 
@@ -23,11 +24,12 @@ import websockets
 TOK = sys.argv[1]
 SID = sys.argv[2] if len(sys.argv) > 2 else None      # None -> discover below
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9229   # NOT 9222 (Obscura owns it)
+BASE = sys.argv[4] if len(sys.argv) > 4 else "127.0.0.1:8090"
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 PROFILE = r"C:\Users\Derek\AppData\Local\hermes\cache\scratch\chrome_wp_test2"
 
 
-def discover_session(host="127.0.0.1:8090"):
+def discover_session(host=BASE):
     """Return the most recently created live session id (or raise)."""
     url = f"http://{host}/api/sessions?t={TOK}"
     try:
@@ -96,7 +98,7 @@ async def main():
             # collect page errors
             await call("Runtime.enable")
             await call("Page.enable")
-            url = f"http://127.0.0.1:8090/?s={SID}&t={TOK}"
+            url = f"http://{BASE}/?s={SID}&t={TOK}"
             await call("Page.navigate", {"url": url})
             # wait for the app to boot
             n = 0

@@ -106,7 +106,7 @@
     <span id="bufferState" class="hint"></span>
   </div>
 
-  <!-- Tracks live with the controls (above chat): audio is host-only, subs per-viewer -->
+  <!-- Tracks live with the controls (above chat): audio is host-only, subs are host-set/overridable -->
   <div class="tracks" id="tracksBar" style="display:none">
     <label for="audioSel">🔊 Audio</label>
     <select id="audioSel" disabled></select>
@@ -187,11 +187,12 @@ function clientToServerNow(){ return Date.now()/1000 + clockSkew; }
 let srcKey = null;          // currently loaded source key
 let base = 0;               // absolute media time corresponding to video.currentTime==0
 const THRESHOLD = 0.9;
-// ---- per-viewer subtitles ----------------------------------------------
-// Text subtitle tracks render CLIENT-SIDE (a <track> element), so each viewer
-// can pick their own language without touching anyone else — no slash
-// commands, no re-encode. The session's sub_choice is just the DEFAULT for
-// people who join; once a viewer picks, their choice survives all broadcasts.
+// ---- subtitles: host sets for everyone, viewers may override locally -----
+// Text subtitle tracks render CLIENT-SIDE (a <track> element). The HOST's
+// pick (dropdown or /subs) is broadcast as the session's sub_choice and
+// applied to EVERYONE when it changes; a viewer's own pick overrides it
+// locally until the next host change. subTouched = "viewer chose for
+// themselves" and is reset whenever the party choice changes so the host wins.
 let subTouched = false;      // viewer used the picker -> stop following the default
 let subLastChoice = 'off';   // this viewer's own subtitle pick ('off' until they choose)
 let lastSetWant = null;      // <track> index last APPLIED by the app (divergence = native CC use)
@@ -202,10 +203,19 @@ let ccTimer = null;
 const SUB_PREF_KEY = 'wp_sub_pref';
 try {
   const savedPref = JSON.parse(localStorage.getItem(SUB_PREF_KEY) || 'null');
-  if (savedPref) { subTouched = true; subLastChoice = savedPref; }
+  if (savedPref && typeof savedPref === 'object' && 'c' in savedPref) {
+    // current format: {c: choice, t: touched} — t=false means "follow the
+    // party choice (the host's pick)"
+    subLastChoice = savedPref.c || 'off';
+    subTouched = !!savedPref.t;
+  } else if (savedPref) {
+    // legacy raw choice: a standing personal preference
+    subTouched = true;
+    subLastChoice = savedPref;
+  }
 } catch(e){}
 function saveSubPref(){
-  try { localStorage.setItem(SUB_PREF_KEY, JSON.stringify(subLastChoice)); } catch(e){}
+  try { localStorage.setItem(SUB_PREF_KEY, JSON.stringify({c: subLastChoice, t: subTouched})); } catch(e){}
 }
 
 function fmt(s){ s=Math.max(0,Math.floor(s)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), ss=s%60;
@@ -322,7 +332,7 @@ function renderSubTracks(sid_){
   });
 }
 
-// ---- subtitle choice plumbing (per-viewer) ------------------------------
+// ---- subtitle choice plumbing (host-set; viewer-overridable) -----------
 function subFileName(p, i){
   const name = String(p).split(/[\\/]/).pop();
   const m = name.match(/\.([a-z]{2,3})\.(ass|ssa|srt|vtt)$/i);
@@ -412,7 +422,9 @@ function renderSubSelect(s){
     });
   }
   subSel.disabled = opts.length <= 1;
-  subLabel.title = 'Per-viewer — pick your own subtitles; everyone can choose independently.';
+  subLabel.title = amHost
+    ? "Set subtitles for everyone — viewers can still override locally."
+    : "Pick your own subtitles (the host can set for everyone; yours overrides until the next host change).";
 }
 
 function applySubChoice(choice){
@@ -461,6 +473,8 @@ function captureNativeCC(){
   lastSetWant = want;
   syncSubSelect(choice);
   noteFor(choice);
+  // the host's native CC flip is a party control too: set it for everyone
+  if (amHost) send({t:'track', sub_choice: choice});
   return true;
 }
 
@@ -533,9 +547,9 @@ function renderTrackUI(s){
   }
   audioSel.disabled = !amHost || t.audio.length < 2;
 
-  // Per-viewer subtitle picker (baked into the app — no slash commands).
-  // The server's sub_choice is only the DEFAULT for new joiners; a viewer who
-  // picks for themselves keeps their choice across every broadcast.
+  // Subtitle picker (baked into the app — no slash commands). The host's pick
+  // is the party choice (broadcast, applies to everyone); a viewer's own pick
+  // overrides it locally until the next host change.
   renderSubSelect(s);
   applySubChoice(activeSubChoice());
 
@@ -558,9 +572,11 @@ document.getElementById('audioSel').onchange = (e) => {
   onTrackChange({audio_track: parseInt(e.target.value, 10)});
 };
 
-// Per-viewer subtitle picker: applies LOCALLY only. Text tracks are a pure
-// client-side overlay, so every viewer chooses their own subtitles without
-// affecting the party (no re-encode, no host permission needed).
+// Subtitle picker. As a VIEWER your pick is local to your own player (text
+// tracks are a pure client-side overlay). As the HOST the dropdown is the
+// party control: the pick is sent to the server as the session's subtitle
+// choice and the broadcast applies it to EVERYONE (viewers may still re-pick
+// locally afterwards).
 subSel.onchange = (e) => {
   const v = e.target.value;
   let choice = 'off';
@@ -571,6 +587,7 @@ subSel.onchange = (e) => {
   subLastChoice = choice;
   saveSubPref();
   applySubChoice(choice);
+  if (amHost) send({t:'track', sub_choice: choice});   // set for everyone
 };
 
 function applyState(s, force){
@@ -609,7 +626,19 @@ function applyState(s, force){
   // hls_base, and hls.js must re-anchor or it plays segment-relative garbage.
   const trkChanged = s.tracks !== undefined &&
                      (s.track_gen !== undefined ? s.track_gen !== session.track_gen : false);
+  // HOST-SET SUBTITLES APPLY TO EVERYONE: when the party's subtitle choice
+  // changes (host dropdown or /subs), every client follows it — dropping any
+  // local pick — then viewers may re-pick locally (the next host change wins
+  // again). Regression: the host's dropdown pick used to stay in his own
+  // browser, so "set for everyone" never reached anyone.
+  const prevSubKey = session.tracks ? subChoiceKey(session.tracks.sub_choice) : null;
   if (s.tracks !== undefined) session.tracks = s.tracks;
+  const newSubKey = session.tracks ? subChoiceKey(session.tracks.sub_choice) : null;
+  if (s.tracks !== undefined && prevSubKey !== null && newSubKey !== prevSubKey) {
+    subTouched = false;
+    subLastChoice = session.tracks.sub_choice || 'off';
+    saveSubPref();
+  }
   if (s.track_gen !== undefined) session.track_gen = s.track_gen;
   if (s.encoded_end !== undefined) session.encoded_end = s.encoded_end;
   const useHls = s.delivery !== 'direct';
@@ -636,7 +665,7 @@ function applyState(s, force){
   } else if (!srcKey) {
     setSource(s.id, s.stream, 0);
   }
-  // subtitles: per-viewer choice (own pick, else the session default)
+  // subtitles: own pick if the viewer overrode the party choice, else the host's
   applySubChoice(activeSubChoice());
   renderTrackUI(s);
 
@@ -706,10 +735,24 @@ function applyState(s, force){
 }
 
 function renderSession(s){
+  const prevSubKey = session && session.tracks ? subChoiceKey(session.tracks.sub_choice) : null;
   session = s;
   if (s.track_gen !== undefined) session.track_gen = s.track_gen;
   if (s.encoded_end !== undefined) session.encoded_end = s.encoded_end;
   if (s.tracks !== undefined) session.tracks = s.tracks;
+  const newSubKey = s.tracks ? subChoiceKey(s.tracks.sub_choice) : null;
+  if (prevSubKey === null) {
+    // FRESH JOIN: a host-set party choice leads — a saved personal pref only
+    // applies while the party is still on the default ('off'). Viewers may
+    // re-pick locally right after; the next host change overrides them again.
+    if (newSubKey !== null && newSubKey !== 'off') subTouched = false;
+  } else if (newSubKey !== prevSubKey) {
+    // RECONNECT: the host changed subs while we were away -> follow the party.
+    subTouched = false;
+    subLastChoice = (s.tracks && s.tracks.sub_choice) || 'off';
+    saveSubPref();
+  }
+  // else reconnect with an unchanged party choice -> keep the local override
   const label = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
   titleEl.textContent = label;
   ovTitle.textContent = '🎬 ' + label;

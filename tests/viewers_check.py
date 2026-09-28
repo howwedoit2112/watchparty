@@ -15,7 +15,7 @@ import asyncio, json, sys, urllib.error, urllib.request
 import websockets
 
 TOK = sys.argv[1] if len(sys.argv) > 1 else ""
-HOST = "127.0.0.1:8090"
+HOST = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1:8090"
 FAILURES = 0
 
 
@@ -71,8 +71,12 @@ async def main():
             sys.exit(0)
         raise
     sid = s["id"]
-    rows = json.loads(open("sessions.json", encoding="utf-8").read())
-    host_tok = next(r["host_token"] for r in rows if r["id"] == sid)
+    # dev endpoint returns host_token directly (dev-only); fall back to the
+    # repo sessions.json only when the server runs from this project dir.
+    host_tok = s.get("host_token")
+    if not host_tok:
+        rows = json.loads(open("sessions.json", encoding="utf-8").read())
+        host_tok = next(r["host_token"] for r in rows if r["id"] == sid)
     print(f"[throwaway] {sid}")
 
     hws = await websockets.connect(f"ws://{HOST}/ws/{sid}{q}&h={host_tok}")

@@ -81,9 +81,12 @@ async def live_checks():
         raise
     sid = s["id"]
     print(f"[throwaway session] {sid}")
-    host_tok = next((r.get("host_token") for r in
-                     json.loads((PROJ / "sessions.json").read_text(encoding="utf-8"))
-                     if r.get("id") == sid), None)
+    # dev endpoint returns host_token directly (dev-only field); fall back to
+    # reading the server's sessions.json when running against a custom base.
+    host_tok = s.get("host_token") or next(
+        (r.get("host_token") for r in
+         json.loads((PROJ / "sessions.json").read_text(encoding="utf-8"))
+         if r.get("id") == sid), None)
     assert host_tok, "no host token for the throwaway session"
 
     vws = await websockets.connect(f"ws://{HOST}/ws/{sid}{q}")

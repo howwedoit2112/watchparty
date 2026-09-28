@@ -16,7 +16,8 @@ the web app** and must work for a friend who has never typed a slash command:
 
 - **Play / pause / skip / seek** — host controls the shared clock; everyone follows
 - **Audio track selection** — host-only (changing it re-encodes the shared stream)
-- **Subtitles** — **per-viewer**; everyone picks their own language in the player
+- **Subtitles** — the host's pick (dropdown in the player, no slash commands)
+  applies to **everyone**; each viewer can still override locally
 - **Party chat** — below the player
 - **Re-sync** — one click when a device drifts
 
@@ -42,15 +43,17 @@ never a requirement for watching.
   the channel embed is a viewer link. Host gestures steer the party clock;
   viewer gestures are local-only (server sends `{type:'denied'}` on ws moves).
 
-## Subtitles (per-viewer, in-app)
+## Subtitles (host-set, viewer-overridable)
 
 - Sidecar files next to the media (`.ass` / `.ssa` / `.srt` / `.vtt`) and
   embedded text tracks are all converted to WebVTT by `/api/subvtt/...` and
   rendered as client-side `<track>` elements.
-- Because rendering is client-side, **each viewer picks their own subtitles**
-  from the `💬 Subtitles` select (or the native CC button). The server's
-  `sub_choice` is only the *default for new joiners* — it never overrides a
-  viewer's own pick.
+- **The host's dropdown pick (or `/subs`) is broadcast as the party's
+  `sub_choice` and applies to EVERY client** — it drops any earlier local
+  pick. Viewers can still re-pick locally for themselves; the next host
+  change wins over them again. (Regression note: the host's dropdown used to
+  apply *only in his own browser* — nothing was sent to the server, so
+  "set it for everyone" silently did nothing.)
 - Bitmap subs (PGS/DVD) can't become text: they are **burned into the video**
   server-side (host-only, session-wide). The picker shows them as
   "(burned in — always on)".
@@ -144,4 +147,4 @@ The player link uses `base_url` in `config.json`.
 ## Commands (secondary interface)
 
 `/play`, `/pause`, `/resume`, `/seek`, `/status`, `/end`, `/host`, `/hostlink`,
-`/tracks`, `/audio`, `/subs` (sets the default for new joiners), `/library`.
+`/tracks`, `/audio`, `/subs` (same as the host dropdown — sets for everyone), `/library`.
