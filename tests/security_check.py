@@ -12,6 +12,8 @@ Usage:
     # SKIPS rather than risk ending a real session.
 
 Checks (all against a throwaway dev session):
+  A0. ws auth close codes: no-token 4403, wrong-token 4403, unknown-sid 4004
+      (runnable in any mode — no session needed)
   A-E. viewer play/pause/seek/track/end  -> denied + state unchanged + alive
   F.   host pause                        -> actually applies
   G.   oversized frame (9 KB)            -> denied 'too_large'
@@ -48,20 +50,54 @@ async def recv_until(ws, types, timeout=6):
             return m
 
 
+async def ws_close_code(url):
+    """Connect; return the server's close code, or None if it stayed open."""
+    try:
+        ws = await websockets.connect(url)
+    except Exception as e:
+        return getattr(getattr(e, "rcvd", None), "code", None)
+    try:
+        await asyncio.wait_for(ws.recv(), 5)
+        await ws.close()
+        return None
+    except asyncio.TimeoutError:
+        await ws.close()
+        return None
+    except websockets.exceptions.ConnectionClosed as e:
+        return e.rcvd.code if e.rcvd else None
+
+
 async def main():
     q = f"?t={TOK}" if TOK else ""
+    failures = 0
+
+    # --- A. auth close codes: no session needed, runnable in ANY mode ---
+    # (assumes the production config — an auth token IS set on the server)
+    checks = [
+        ("no-token", f"ws://{HOST}/ws/zzz", 4403),
+        ("wrong-token", f"ws://{HOST}/ws/zzz?t=wrong-{TOK or 'x'}", 4403),
+    ]
+    if TOK:
+        # a valid token must get PAST auth, then fail on the unknown sid
+        checks.append(("unknown-sid", f"ws://{HOST}/ws/zzz{q}", 4004))
+    for label, url, want in checks:
+        got = await ws_close_code(url)
+        ok = got == want
+        failures += 0 if ok else 1
+        print(f"[{label:11s}] close code {got} (want {want}) -> {'PASS' if ok else '**FAIL**'}")
+
     try:
         s = http(f"/api/dev/session?title=2001%20-%20A%20Space%20Odyssey{q.replace('?', '&') if q else ''}", "POST")
     except urllib.error.HTTPError as e:
         if e.code == 403:
             print("SKIP: dev endpoint disabled — start the server with "
-                  "WATCHPARTY_DEV=1 to run this test (never against a live party)")
-            return 0
+                  "WATCHPARTY_DEV=1 to run the remaining checks")
+            print(f"\n=== SECURITY REGRESSION: {'close-code checks only — ALL PASS' if failures == 0 else f'{failures} FAILURE(S)'} ===")
+            return 1 if failures else 0
         raise
     sid = s["id"]
     print(f"[throwaway session] {sid}")
 
-    failures = 0
     try:
         async with websockets.connect(f"ws://{HOST}/ws/{sid}{q or '?t='}") as vws:
             h = await recv_until(vws, ["hello"])
