@@ -56,6 +56,39 @@ vtt3 = wp._to_vtt(srt, ".srt", 10.0)
 print("=== .srt with shift=10 ===")
 print(vtt3)
 
+# --- regression: .vtt WITH a shift used to return a bare "WEBVTT" stub ------
+print()
+print("=== .vtt with shift (was: 0 cues) ===")
+vtt_in = "WEBVTT\n\n00:00:10.000 --> 00:00:12.000\nHello\n\n00:01:00.000 --> 00:01:02.000 align:start position:10%\nWorld\n"
+vtt_shifted = wp._to_vtt(vtt_in, ".vtt", shift=-5.0)
+cues = [ln for ln in vtt_shifted.splitlines() if "-->" in ln]
+print(vtt_shifted)
+assert len(cues) == 2, f"expected 2 cues, got {len(cues)}"
+assert "00:00:05.000 --> 00:00:07.000" in vtt_shifted, "first cue not shifted"
+assert "00:00:55.000 --> 00:00:57.000 align:start position:10%" in vtt_shifted, "cue settings must survive"
+print("PASS: shifted .vtt keeps cues + settings")
+
+# .vtt WITHOUT shift must still pass through byte-identical
+assert wp._to_vtt(vtt_in, ".vtt", 0.0) == vtt_in, "no-shift .vtt must be passthrough"
+print("PASS: no-shift .vtt passthrough")
+
+# --- _ts_shift unit checks (no-hours form + fraction padding) --------------
+print()
+print("=== _ts_shift edge cases ===")
+checks = [
+    ("00:01:00.000", 5.0, "00:01:05.000"),     # standard hh:mm:ss.mmm
+    ("01:00.000", 5.0, "00:01:05.000"),        # mm:ss.mmm (hours omitted)
+    ("00:00:10.4", 0.0, "00:00:10.400"),       # 1-digit fraction = 400ms
+    ("00:00:10.45", 0.0, "00:00:10.450"),      # 2-digit fraction = 450ms
+    ("00:00:02.000", -5.0, "00:00:00.000"),    # clamped at zero
+]
+for ts, sh, want in checks:
+    got = wp._ts_shift(ts, sh)
+    status = "ok" if got == want else f"**MISMATCH want {want}**"
+    print(f"  _ts_shift({ts!r}, {sh}) -> {got!r}  [{status}]")
+    assert got == want, f"_ts_shift({ts!r},{sh}) = {got!r}, want {want!r}"
+print("PASS: _ts_shift edges")
+
 # timestamp fn unit checks
 for t in ["0:00:04.56", "0:01:30.82", "1:02:03.4", "0:00:01:10"]:
     print(f"_ass_ts({t!r}) ->", wp._ass_ts(t))

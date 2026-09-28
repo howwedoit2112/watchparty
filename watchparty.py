@@ -507,7 +507,11 @@ def _session_to_disk(s: Session) -> dict:
 def save_sessions():
     try:
         data = [_session_to_disk(s) for s in SESSIONS.values()]
-        PERSIST_PATH.write_text(json.dumps(data), encoding="utf-8")
+        # Atomic write: a kill mid-write (SIGTERM, power loss) used to leave a
+        # truncated sessions.json, and the next boot silently started empty.
+        tmp = PERSIST_PATH.with_name(PERSIST_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, PERSIST_PATH)
     except Exception as e:
         print(f"[watchparty] save_sessions failed: {e}")
 
@@ -547,6 +551,7 @@ def load_sessions():
             s.host_user = d.get("host_user")
             s.burn_gen = -1                    # never trust a restored burn encode
             s.hls_proc = None                  # never restore a live process
+            s.hls_logfh = None
             # A session saved by an older build may have a mid-file origin
             # (the origin used to follow the playhead). Segments on disk are
             # purged at startup, so reset to 0 — a full encode, seekable anywhere.
@@ -568,6 +573,14 @@ def _auth_ok(token: str | None) -> bool:
         return False
     # constant-time compare: a plain == leaks token bytes via timing
     return secrets.compare_digest(token, AUTH_TOKEN)
+
+
+def _is_host_token(s, h: str | None) -> bool:
+    """True when a ws handshake's h= token matches the session's CURRENT host
+    token. Called per message (not only at connect) so a /host transfer
+    demotes the previous host's still-connected socket on its next message
+    instead of leaving them in control until they happen to disconnect."""
+    return bool(h) and secrets.compare_digest(h, getattr(s, "host_token", "") or "")
 
 
 # ---------------------------------------------------------------- nickname cookie
@@ -612,6 +625,7 @@ async def _end_session(s: Session):
     # drop from the registry first so no new request can reach a dead session
     SESSIONS.pop(s.id, None)
     SESSION_WS.pop(s.id, None)
+    SESSION_CHAT.pop(s.id, None)   # chat for a dead session goes with it
     stop_hls_runner(s)   # kill the ffmpeg writer
     # keep hls segments for ~1h in case viewers reload; sweeper purges later
     save_sessions()
@@ -677,13 +691,23 @@ async def sweeper():
             elif not SESSION_WS.get(sid) and now - s.last_activity > 12 * 3600:
                 stop_hls_runner(s)
                 SESSIONS.pop(sid, None)
+                SESSION_CHAT.pop(sid, None)
                 changed = True
-        # HLS disk hygiene: purge segment dirs for dead sessions after 1h
+        # HLS disk hygiene: purge segment dirs + encode logs for dead sessions
         if HLS_ROOT.is_dir():
             for d in HLS_ROOT.iterdir():
                 if d.is_dir() and d.name not in SESSIONS and now - d.stat().st_mtime > 3600:
                     import shutil
                     shutil.rmtree(d, ignore_errors=True)
+            # ffmpeg_<sid>.log files sit NEXT TO the segment dirs (not inside
+            # them) and were never purged — one per session, accumulating
+            # forever. Same 1h rule; a live session's log keeps its mtime fresh.
+            for f in HLS_ROOT.glob("ffmpeg_*.log"):
+                try:
+                    if f.stem[7:] not in SESSIONS and now - f.stat().st_mtime > 3600:
+                        f.unlink()
+                except Exception:
+                    pass
         if changed:
             save_sessions()
 
@@ -833,7 +857,14 @@ def ensure_hls_runner(s: Session, start: float):
              "-hls_segment_filename", str(d / "seg%06d.ts"),
              str(d / "index.m3u8")]
     err_log = HLS_ROOT / f"ffmpeg_{s.id}.log"
-    s.hls_proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=open(err_log, "wb"))
+    s.hls_logfh = open(err_log, "wb")
+    try:
+        s.hls_proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=s.hls_logfh)
+    except Exception:
+        # ffmpeg missing / bad args: don't leak the log handle we just opened
+        s.hls_logfh.close()
+        s.hls_logfh = None
+        raise
     s.hls_gen_at = time.time()
     s.last_activity = time.time()
 
@@ -845,6 +876,16 @@ def stop_hls_runner(s: Session):
         except Exception:
             pass
         s.hls_proc = None
+    # close the stderr log handle. It used to be opened inline and never
+    # closed: every track switch leaked a file handle, and on Windows an open
+    # handle BLOCKS the sweeper from deleting the old ffmpeg log.
+    fh = getattr(s, "hls_logfh", None)
+    if fh:
+        try:
+            fh.close()
+        except Exception:
+            pass
+        s.hls_logfh = None
 
 def hls_playable_end(s: Session) -> float:
     """Last media timestamp encoded so far (from the playlist)."""
@@ -1009,6 +1050,10 @@ def _extract_embedded_subs(s: Session, stream_idx: int) -> str | None:
     key = (s.item["file"], stream_idx)
     if key in _EMB_SUB_CACHE:
         return _EMB_SUB_CACHE[key]
+    # Bound the cache: every (file, stream) pair ever watched would otherwise
+    # stay resident for the life of the process (tens of KB each).
+    if len(_EMB_SUB_CACHE) > 128:
+        _EMB_SUB_CACHE.clear()
     try:
         r = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(Path(s.item["file"])),
@@ -1027,11 +1072,19 @@ def _extract_embedded_subs(s: Session, stream_idx: int) -> str | None:
     return None
 
 def _ts_shift(ts: str, shift: float) -> str:
-    """Shift a VTT timestamp (hh:mm:ss.mmm) by `shift` seconds, clamped at 0."""
-    m = re.match(r"(\d+):(\d+):(\d+)\.(\d+)", ts)
+    """Shift a VTT timestamp by `shift` seconds, clamped at 0.
+
+    Accepts both `hh:mm:ss.mmm` and the shorter `mm:ss.mmm` form (WEBVTT allows
+    omitting hours); the old regex silently returned no-hour timestamps
+    UNSHIFTED, so a shifted cue could drift out of sync with its video.
+    """
+    m = re.match(r"(?:(\d+):)?(\d+):(\d+)\.(\d+)", ts)
     if not m:
         return ts
-    h, mi, se, ms = (int(x) for x in m.groups())
+    h = int(m.group(1) or 0)
+    mi, se = int(m.group(2)), int(m.group(3))
+    # fraction: '.4' is 400 ms and '.45' is 450 ms, not 4/45 ms — pad right
+    ms = int((m.group(4) + "00")[:3])
     total = h * 3600 + mi * 60 + se + ms / 1000 + shift
     if total < 0:
         total = 0
@@ -1052,6 +1105,24 @@ def _to_vtt(text: str, ext: str, shift: float = 0.0) -> str:
         line = lines[i].strip()
         if not line:
             i += 1
+            continue
+        if ext == ".vtt" and "-->" in line:
+            # .vtt WITH a shift: shift both cue timestamps and preserve the cue
+            # settings after them. (Regression: without this branch a shifted
+            # .vtt matched no case below and returned a bare "WEBVTT" stub —
+            # every cue silently dropped, i.e. "subtitles do nothing".)
+            left, right = line.split("-->", 1)
+            right = right.strip()
+            m = re.match(r"(\S+)(.*)$", right)
+            end_ts, settings = (m.group(1), m.group(2)) if m else (right, "")
+            out.append(f"{_ts_shift(left.strip(), shift)} --> {_ts_shift(end_ts, shift)}{settings}")
+            i += 1
+            buf = []
+            while i < len(lines) and lines[i].strip():
+                buf.append(lines[i].rstrip())
+                i += 1
+            out.extend(buf)
+            out.append("")
             continue
         if ext == ".srt" and "-->" in line:
             ts = _ts_shift(line.split("-->")[0].strip().replace(",", "."), shift)
@@ -1159,7 +1230,14 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     if not s:
         await ws.close(code=4004)   # session gone/expired
         return
-    is_host = bool(ws.query_params.get("h")) and secrets.compare_digest(ws.query_params.get("h"), getattr(s, "host_token", "") or "")
+    is_host = _is_host_token(s, ws.query_params.get("h"))
+
+    def _host_now() -> bool:
+        """Host identity re-evaluated per message: /host rotates host_token,
+        and a connect-time snapshot let an ex-host keep full control until
+        they disconnected."""
+        return _is_host_token(s, ws.query_params.get("h"))
+
     # Nickname is auto-applied from the visitor cookie at JOIN time, so early
     # chat messages already carry the right name even before they type it.
     nick = _nick_from_ws(ws)
@@ -1191,15 +1269,15 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             # marked unchanged. Setting changed=False and falling through ran
             # the real handler anyway — a viewer could pause/seek EVERYONE, and
             # {"t":"end"} closed the whole party while showing only a "denied".
-            if not is_host and t in ("play", "pause", "seek", "end", "track"):
+            if not _host_now() and t in ("play", "pause", "seek", "end", "track"):
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
             changed = True
             if t == "track":
                 # Host switches audio track and/or subtitles for EVERYONE.
                 # Viewers never reach this branch (dropped as host-only above);
-                # the inner is_host guard below stays as defense in depth.
-                if not is_host:
+                # the inner re-check below stays as defense in depth.
+                if not _host_now():
                     changed = False
                 else:
                     a = data.get("audio_track")
@@ -1313,7 +1391,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                     # so a viewer who already set a name is always attributed.
                     nick = _clean_nick(data.get("nickname")) or _nick_from_ws(ws)
                     msg = {
-                        "from": "host" if is_host else None,
+                        "from": "host" if _host_now() else None,
                         "nickname": nick,
                         "client_id": str(uuid.uuid4())[:6],
                         "text": text,
@@ -1344,9 +1422,13 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         SESSION_WS.get(s.id, set()).discard(ws)
         if getattr(s, "host_ws", None) is ws:
             s.host_ws = None
-        # Host leaving = clock freezes (party holds position until host returns).
-        # Viewers leaving never touch the clock.
-        if is_host and s.state == "playing" and not SESSION_WS.get(s.id):
+        # Freeze when the LAST connection leaves: the resume-where-you-left-off
+        # promise depends on it. This used to require is_host, so when the host
+        # dropped first and the last VIEWER left afterwards, the clock kept
+        # running with nobody watching — rejoining 20 minutes later found the
+        # movie 20 minutes in. (Viewers leaving while others remain still never
+        # touch the clock.)
+        if s.state == "playing" and not SESSION_WS.get(s.id):
             s.offset = s.progress()
             s.state = "paused"
             save_sessions()
@@ -1491,6 +1573,15 @@ async def host(interaction: discord.Interaction, user: discord.User):
     s.host_token = uuid.uuid4().hex[:12]   # invalidate the old host link
     s.host_user = user.id
     save_sessions()
+    # Demote the old host's LIVE socket immediately: the ws loop re-checks the
+    # handshake token per message, but tell it now so its UI flips to viewer
+    # mode (and it stops showing "You are the HOST").
+    try:
+        if getattr(s, "host_ws", None):
+            await s.host_ws.send_json({"type": "demoted"})
+    except Exception:
+        pass
+    s.host_ws = None   # the new host's socket claims it when they connect
     host_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "") + f"&h={s.host_token}"
     await interaction.response.send_message(
         f"🎬 **{user.display_name}** is now the host. Their control link has been sent to them privately.",

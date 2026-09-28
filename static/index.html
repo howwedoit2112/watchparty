@@ -150,6 +150,15 @@ const subSel = document.getElementById('subSel');
 const subLabel = document.getElementById('subLabel');
 
 let ws = null, session = null, driftTimer = null, hls = null, frontierTimer = null;
+// Stops every background loop (drift correction, frontier polling, CC
+// observation). Called when the connection is unrecoverably gone or the party
+// ended: without it the 2s frontier poll kept hitting /api/session forever and
+// the drift loop could keep restarting local playback over the "ended" overlay.
+function stopAllTimers(){
+  if (driftTimer) { clearInterval(driftTimer); driftTimer = null; }
+  if (frontierTimer) { clearInterval(frontierTimer); frontierTimer = null; }
+  if (ccTimer) { clearInterval(ccTimer); ccTimer = null; }
+}
 // Client wall-clock skew vs the SERVER's clock. All master-clock math
 // converts server timestamps (started_wall) into client time with this.
 // Without it, a device with a 10-30s wrong system clock sits permanently
@@ -556,6 +565,7 @@ function applyState(s, force){
   stateEl.textContent = s.state==='playing' ? '▶ playing' : s.state==='paused' ? '⏸ paused' : s.state==='ended' ? '🏁 ended' : '⏳ waiting';
 
   if (s.state === 'ended') {
+    stopAllTimers();   // ended = nothing left to poll or correct
     overlay.classList.remove('hidden');
     spinner.style.display='none';
     joinBtn.style.display='none';
@@ -720,6 +730,24 @@ function connect(){
       clientsEl.textContent = m.session.clients;
     } else if (m.type === 'chat') {
       handleChatMsg(m.message);
+    } else if (m.type === 'demoted') {
+      // Hosting was transferred via /host: this socket's token is now stale,
+      // so the server will deny every control message from here on. Flip the
+      // UI to viewer mode now instead of waiting for a denied round-trip.
+      amHost = false;
+      document.getElementById('modeHint').textContent =
+        'Viewer mode — hosting was transferred. Your controls only affect your own player now.';
+      try { if (session) renderTrackUI(session); } catch(e){}
+    } else if (m.type === 'denied') {
+      // A control action was refused. 'viewer' after a /host transfer means
+      // our token went stale mid-session: flip to viewer mode. Rate-limit
+      // denials are silent (the chat UI shows nothing — no error spam).
+      if (m.why === 'viewer') {
+        amHost = false;
+        document.getElementById('modeHint').textContent =
+          'Viewer mode — playback follows the host. Your controls only affect your own player.';
+        try { if (session) renderTrackUI(session); } catch(e){}
+      }
     } else if (m.type === 'pong') {
       // RFC-style estimate: skew = serverTime - clientTime, corrected for
       // half the round trip. Re-measured periodically by the drift loop.
@@ -732,6 +760,8 @@ function connect(){
     if (session && session.state === 'ended') return; // session closed normally
     // 4004 = session gone (expired/purged/restart). Not recoverable: tell the user.
     if (ev.code === 4004) {
+      stopAllTimers();               // no ghost polling / ghost playback
+      try { video.pause(); } catch(e){}
       syncEl.textContent = 'sync: session gone'; syncEl.className = 'sync fix';
       overlay.classList.remove('hidden');
       spinner.style.display='none';
@@ -741,6 +771,8 @@ function connect(){
       return;   // no reconnect
     }
     if (ev.code === 4403) {
+      stopAllTimers();
+      try { video.pause(); } catch(e){}
       syncEl.textContent = 'sync: bad link'; syncEl.className = 'sync fix';
       showErr('Invalid or expired link (missing token). Use the link from the bot.');
       return;
@@ -754,6 +786,8 @@ function connect(){
         else { setTimeout(connect, Math.min(3000 * wsAttempts, 15000)); }
       }).catch(() => setTimeout(connect, Math.min(3000 * wsAttempts, 15000)));
     } else {
+      stopAllTimers();               // give up: stop polling and local playback
+      try { video.pause(); } catch(e){}
       syncEl.textContent = 'sync: offline'; syncEl.className = 'sync fix';
       showErr('Lost connection to the watch-party server and could not re-establish it. Refresh the page once the server is running again.');
     }
@@ -763,6 +797,8 @@ function connect(){
 
 function startDriftLoop(){
   if (driftTimer) clearInterval(driftTimer);
+  if (frontierTimer) clearInterval(frontierTimer);
+  driftTimer = null; frontierTimer = null;
   driftTimer = setInterval(() => {
     // keep the clock-skew estimate fresh (cheap, every 5th tick)
     if (ws && ws.readyState===1 && (Date.now()/1000) % 10 < 2) send({t:'ping'});
