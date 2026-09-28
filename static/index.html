@@ -59,6 +59,20 @@
   .chat-input-row input { flex:1; background:#0b0d12; color:var(--text); border:1px solid #2a3346; border-radius:8px; padding:9px 12px; font-size:14px; outline:none; }
   .chat-input-row input:focus { border-color:var(--accent); }
   .chat-send { min-width:70px; }
+  /* Watching-now box: who is in the party right now (named or not) */
+  .watching { padding:8px 14px 6px; border-bottom:1px solid #232a3a; background:#0e1220; }
+  .watching-label { font-size:12px; font-weight:700; color:var(--dim); text-transform:uppercase; letter-spacing:.04em; }
+  .watching-label b { color:var(--text); }
+  .viewer-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .viewer-chip { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:600;
+                 color:var(--text); background:#1b2133; border:1px solid #2a3346; border-radius:999px;
+                 padding:3px 10px; max-width:200px; }
+  .viewer-chip .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); flex:0 0 auto; }
+  .viewer-chip.host { border-color:var(--warn); color:var(--warn); }
+  .viewer-chip.host .dot { background:var(--warn); }
+  .viewer-chip.me { background:#232b44; border-color:var(--accent); }
+  .viewer-chip .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .viewer-chip .you { color:var(--dim); font-weight:600; }
 </style>
 </head>
 <body>
@@ -111,6 +125,10 @@
         <input type="text" id="nickInput" placeholder="Your name" maxlength="24" autocomplete="off">
         <button type="button" id="nickSetBtn" class="btn ghost nick-set">Set</button>
       </label>
+    </div>
+    <div class="watching" id="watchingBox">
+      <span class="watching-label">👀 Watching now <b id="watchingCount">0</b></span>
+      <div class="viewer-chips" id="viewerChips"></div>
     </div>
     <div class="chat-messages" id="chatMessages"></div>
     <form class="chat-input-row" id="chatForm">
@@ -718,6 +736,7 @@ function connect(){
     if (m.type === 'hello') {
       wsAttempts = 0;
       amHost = !!m.host;
+      myViewerId = m.viewer_id || null;
       // Server read our nickname from the join-time cookie: fill the field if
       // it's empty (e.g. first visit with a cookie set by another browser tab).
       if (m.nickname && !nickInput.value) nickInput.value = m.nickname;
@@ -725,6 +744,8 @@ function connect(){
       startDriftLoop();
       measureSkew();          // calibrate server clock as early as possible
       loadChatHistory();      // load past chat messages on join
+    } else if (m.type === 'viewers') {
+      renderViewers(m.viewers, m.count);
     } else if (m.type === 'state') {
       applyState(m.session, false);
       clientsEl.textContent = m.session.clients;
@@ -951,6 +972,9 @@ const nickSetBtn = document.getElementById('nickSetBtn');
 function applyNick(){
   nickSaved = nickInput.value.trim().slice(0, 24);
   setNickCookie(nickSaved);
+  // live-update the viewing roster so everyone sees the new name at once
+  // (empty string = cleared back to "Viewer <id>")
+  send({t:'nick', nickname: nickSaved});
   nickSetBtn.textContent = nickSaved ? 'Saved ✓' : 'Cleared ✓';
   setTimeout(() => { nickSetBtn.textContent = 'Set'; }, 1600);
 }
@@ -958,6 +982,42 @@ nickSetBtn.addEventListener('click', applyNick);
 nickInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); applyNick(); }
 });
+
+// ---- watching-now box -----------------------------------------------------
+// Who is in the party right now. The server broadcasts the roster on every
+// join/leave/rename; every connection appears even without a name (shown as
+// "Viewer <id>"), and your own chip is highlighted.
+let myViewerId = null;
+function renderViewers(viewers, count){
+  const chips = document.getElementById('viewerChips');
+  const cnt = document.getElementById('watchingCount');
+  if (!chips) return;
+  const list = viewers || [];
+  const n = (count !== undefined && count !== null) ? count : list.length;
+  cnt.textContent = n;
+  // keep the controls-bar pill in step: it only refreshes on state broadcasts
+  // (play/pause/seek), so joins/leaves used to leave it stale
+  if (clientsEl) clientsEl.textContent = n;
+  chips.innerHTML = '';
+  list.forEach(v => {
+    const chip = document.createElement('span');
+    chip.className = 'viewer-chip' + (v.host ? ' host' : '') + (v.id === myViewerId ? ' me' : '');
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = (v.host ? '👑 ' : '') + (v.nickname || (v.host ? 'Host' : ('Viewer ' + (v.id || '?'))));
+    chip.appendChild(dot);
+    chip.appendChild(nm);
+    if (v.id === myViewerId) {
+      const you = document.createElement('span');
+      you.className = 'you';
+      you.textContent = '(you)';
+      chip.appendChild(you);
+    }
+    chips.appendChild(chip);
+  });
+}
 
 function timeStr(ts){
   const d = new Date(ts * 1000);

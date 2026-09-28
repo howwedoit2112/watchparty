@@ -363,6 +363,11 @@ def probe_media(path: str) -> dict:
 # ---------------------------------------------------------------- sessions
 SESSION_WS: dict[str, set] = {}
 SESSION_CHAT: dict[str, list] = {}  # sid -> recent chat messages (max 100)
+# sid -> {viewer_id: {"ws": ws, "nickname": str|None}} — the "watching now"
+# roster driving the viewers box in the chat panel. Every CONNECTION gets an
+# entry, named or not; the id is stable for the connection's life so chat
+# attribution and the roster agree.
+SESSION_VIEWERS: dict[str, dict[str, dict]] = {}
 
 class Session:
     def __init__(self, item, show_title=None, season=None, episode=None):
@@ -612,6 +617,31 @@ async def broadcast(s: Session):
     for ws in dead:
         SESSION_WS.get(s.id, set()).discard(ws)
 
+def _viewers_payload(s: Session) -> list:
+    """Roster for the viewers box: host first, then named, then anonymous."""
+    out = []
+    for vid, ent in SESSION_VIEWERS.get(s.id, {}).items():
+        ws = ent.get("ws")
+        is_h = bool(ws) and _is_host_token(s, ws.query_params.get("h"))
+        out.append({"id": vid, "nickname": ent.get("nickname") or None, "host": is_h})
+    out.sort(key=lambda v: (not v["host"], v["nickname"] is None, v["id"]))
+    return out
+
+async def broadcast_viewers(s: Session):
+    """Push the current viewer roster to everyone in the session."""
+    if s.id not in SESSION_VIEWERS:
+        return
+    viewers = _viewers_payload(s)
+    data = {"type": "viewers", "viewers": viewers, "count": len(viewers)}
+    dead = []
+    for ws in list(SESSION_WS.get(s.id, ())):
+        try:
+            await ws.send_json(data)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        SESSION_WS.get(s.id, set()).discard(ws)
+
 async def _end_session(s: Session):
     """Close a session: capture position, notify clients, drop state."""
     if s.state == "playing":
@@ -626,6 +656,7 @@ async def _end_session(s: Session):
     SESSIONS.pop(s.id, None)
     SESSION_WS.pop(s.id, None)
     SESSION_CHAT.pop(s.id, None)   # chat for a dead session goes with it
+    SESSION_VIEWERS.pop(s.id, None)
     stop_hls_runner(s)   # kill the ffmpeg writer
     # keep hls segments for ~1h in case viewers reload; sweeper purges later
     save_sessions()
@@ -692,6 +723,7 @@ async def sweeper():
                 stop_hls_runner(s)
                 SESSIONS.pop(sid, None)
                 SESSION_CHAT.pop(sid, None)
+                SESSION_VIEWERS.pop(sid, None)
                 changed = True
         # HLS disk hygiene: purge segment dirs + encode logs for dead sessions
         if HLS_ROOT.is_dir():
@@ -1241,10 +1273,16 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     # Nickname is auto-applied from the visitor cookie at JOIN time, so early
     # chat messages already carry the right name even before they type it.
     nick = _nick_from_ws(ws)
-    await ws.send_json({"type": "hello", "session": s.to_dict(), "host": is_host, "nickname": nick})
+    viewer_id = str(uuid.uuid4())[:6]   # stable for this connection's life
+    # Register AFTER hello succeeds: a dead socket that fails the very first
+    # write must not leave a ghost entry in the roster (it would never reach
+    # the try/finally that cleans entries up).
+    await ws.send_json({"type": "hello", "session": s.to_dict(), "host": is_host, "nickname": nick, "viewer_id": viewer_id})
+    SESSION_VIEWERS.setdefault(s.id, {})[viewer_id] = {"ws": ws, "nickname": nick}
     if is_host:
         s.host_ws = ws
     SESSION_WS.setdefault(s.id, set()).add(ws)
+    asyncio.create_task(broadcast_viewers(s))   # everyone sees who's here now
     chat_times: list[float] = []   # per-connection chat rate limiter
     try:
         while True:
@@ -1390,10 +1428,18 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                     # the handshake cookie) and fall back to the join-time cookie
                     # so a viewer who already set a name is always attributed.
                     nick = _clean_nick(data.get("nickname")) or _nick_from_ws(ws)
+                    # keep the roster in step: a message carrying a name also
+                    # (re)names this connection in the viewers box
+                    ent = SESSION_VIEWERS.get(s.id, {}).get(viewer_id)
+                    if ent is not None:
+                        newnick = _clean_nick(data.get("nickname")) or nick
+                        if newnick and ent.get("nickname") != newnick:
+                            ent["nickname"] = newnick
+                            asyncio.create_task(broadcast_viewers(s))
                     msg = {
                         "from": "host" if _host_now() else None,
                         "nickname": nick,
-                        "client_id": str(uuid.uuid4())[:6],
+                        "client_id": viewer_id,   # same id the roster shows
                         "text": text,
                         "ts": time.time(),
                     }
@@ -1408,6 +1454,17 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                         except Exception:
                             pass
                 changed = False
+            elif t == "nick":
+                # Live nickname update (the Set button / first chat). The cookie
+                # already rides future handshakes; this refreshes the CURRENT
+                # connection's roster entry so the viewers box updates at once.
+                # An empty name clears it back to "Viewer <id>" for everyone.
+                n = _clean_nick(data.get("nickname"))
+                ent = SESSION_VIEWERS.get(s.id, {}).get(viewer_id)
+                if ent is not None and ent.get("nickname") != n:
+                    ent["nickname"] = n
+                    asyncio.create_task(broadcast_viewers(s))
+                changed = False
             elif t == "end":
                 await _end_session(s)
                 return
@@ -1420,6 +1477,15 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         pass
     finally:
         SESSION_WS.get(s.id, set()).discard(ws)
+        # drop this connection from the viewers roster (only if it's still the
+        # registered socket for that id — a reconnect with the same id can't
+        # happen, but be defensive)
+        ent = SESSION_VIEWERS.get(s.id, {}).get(viewer_id)
+        if ent is not None and ent.get("ws") is ws:
+            SESSION_VIEWERS.get(s.id, {}).pop(viewer_id, None)
+            if not SESSION_VIEWERS.get(s.id):
+                SESSION_VIEWERS.pop(s.id, None)
+            asyncio.create_task(broadcast_viewers(s))
         if getattr(s, "host_ws", None) is ws:
             s.host_ws = None
         # Freeze when the LAST connection leaves: the resume-where-you-left-off
