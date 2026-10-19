@@ -370,7 +370,7 @@ SESSION_CHAT: dict[str, list] = {}  # sid -> recent chat messages (max 100)
 SESSION_VIEWERS: dict[str, dict[str, dict]] = {}
 
 class Session:
-    def __init__(self, item, show_title=None, season=None, episode=None):
+    def __init__(self, item, show_title=None, season=None, episode=None, shelf=None):
         self.id = uuid.uuid4().hex[:8]
         self.item = item
         self.show_title = show_title
@@ -383,14 +383,22 @@ class Session:
         self.offset = 0.0
         self.duration = 0.0
         self.channel_id = None
-        p = probe_media(item["file"])
-        self.delivery = p["delivery"]         # direct | remux | transcode
-        self.copy_video = p["copy_video"]
-        self.copy_audio = p["copy_audio"]
-        self.duration = p["duration"]
-        # ---- track selection (host-controlled, session-wide) ----------------
-        self.audio_tracks = p.get("audio_tracks", [])
-        self.sub_tracks = p.get("sub_tracks", [])
+        self.shelf = shelf                      # "movies" | "shows" | None (browse session)
+        if item is None:
+            # Browse session: no media yet. duration 0 keeps the sweeper's
+            # auto-end guard (s.duration > 0) from ever firing on an idle shelf.
+            self.delivery = "direct"; self.copy_video = False; self.copy_audio = False
+            self.duration = 0.0
+            self.audio_tracks = []; self.sub_tracks = []
+        else:
+            p = probe_media(item["file"])
+            self.delivery = p["delivery"]         # direct | remux | transcode
+            self.copy_video = p["copy_video"]
+            self.copy_audio = p["copy_audio"]
+            self.duration = p["duration"]
+            # ---- track selection (host-controlled, session-wide) ----------------
+            self.audio_tracks = p.get("audio_tracks", [])
+            self.sub_tracks = p.get("sub_tracks", [])
         self.audio_track = 0                  # ORDINAL within audio_tracks, not stream index
         self.sub_choice = "off"               # "off" | {"kind":"text","ord":n} | {"kind":"burn","ord":n}
         self.track_gen = 0                    # bumped on change -> invalidates HLS
@@ -463,10 +471,11 @@ class Session:
         stream = f"/api/stream/{self.id}" if self.delivery == "direct" else f"/api/hls/{self.id}/index.m3u8"
         return {
             "id": self.id,
-            "title": self.item["title"],
+            "title": self.item["title"] if self.item else None,
             "show": self.show_title,
             "season": self.season,
             "episode": self.episode,
+            "shelf": getattr(self, "shelf", None),
             "state": self.state,
             "offset": self.offset,
             "started_wall": self.started_at,
@@ -481,8 +490,8 @@ class Session:
             # got and a wait on it deadlocks.
             "encoded_end": (hls_playable_end(self) if self.delivery != "direct" else self.duration),
             "stream": stream,
-            "poster": f"/api/poster/{self.id}" if self.item.get("poster") else None,
-            "subs": self.item.get("subs", []),
+            "poster": (f"/api/poster/{self.id}" if self.item and self.item.get("poster") else None),
+            "subs": self.item.get("subs", []) if self.item else [],
             "tracks": self.tracks_payload(),
             "track_gen": self.track_gen,
             # getattr defaults: to_dict() is the serializer behind EVERY
@@ -538,6 +547,7 @@ def _session_to_disk(s: Session) -> dict:
             for q in s.queue
         ],
         "media_gen": s.media_gen,
+        "shelf": getattr(s, "shelf", None),
     }
 
 def save_sessions():
@@ -588,6 +598,10 @@ def load_sessions():
             q = d.get("queue")
             s.queue = [x for x in q if isinstance(x, dict) and x.get("item")] if isinstance(q, list) else []
             s.media_gen = int(d.get("media_gen", 0) or 0)
+            # Shelf is optional: a sessions.json row from an older build has no
+            # such key — None means a normal media session (same defense as
+            # host_token above).
+            s.shelf = d.get("shelf") or None
             s.advancing = False
             s.qwd_task = None
             s.burn_gen = -1                    # never trust a restored burn encode
@@ -757,7 +771,9 @@ async def _queue_season(s: Session, show, season, from_episode=None) -> int:
         frm = int(from_episode) if from_episode is not None else None
     except (TypeError, ValueError):
         frm = None
-    have = {s.item.get("id")} | {x["item"].get("id") for x in s.queue}
+    # s.item is None on an idle shelf-browse session — read it defensively
+    # or the first shelf show-play would AttributeError before ever starting.
+    have = {(s.item or {}).get("id")} | {x["item"].get("id") for x in s.queue}
     added = 0
     for e in sorted(eps, key=lambda e: e.get("episode", 0)):
         if frm is not None and (e.get("episode") or 0) <= frm:
@@ -1216,11 +1232,16 @@ async def index(t: str | None = None):
     return FileResponse(str(BASE / "static" / "index.html"))
 
 @app.get("/api/library")
-async def api_library(t: str | None = None):
+async def api_library(t: str | None = None, cat: str | None = None):
     if not _auth_ok(t):
         raise HTTPException(403, "unauthorized")
     # never block the web loop on a NAS scan either
-    return JSONResponse(await get_library_async())
+    lib = await get_library_async()
+    if cat == "movies":
+        lib = {"movies": lib.get("movies", []), "shows": []}
+    elif cat == "shows":
+        lib = {"movies": [], "shows": lib.get("shows", [])}
+    return JSONResponse(lib)
 
 @app.get("/api/sessions")
 async def api_sessions(t: str | None = None):
@@ -1244,6 +1265,10 @@ async def stream(sid: str, t: str | None = None):
     s = SESSIONS.get(sid)
     if not s:
         raise HTTPException(404, "no such session")
+    if not s.item:
+        # Idle shelf-browse session: no media resolved yet. The client must
+        # get a clean 404, not a TypeError on s.item["file"] -> 500.
+        raise HTTPException(404, "no media loaded")
     path = Path(s.item["file"])
     if not path.is_file():
         raise HTTPException(404, "media file missing")
@@ -1506,19 +1531,26 @@ async def api_chat(sid: str, t: str | None = None):
 
 @app.post("/api/dev/session")
 async def dev_session(title: str, season: int | None = None, episode: int | None = None,
-                      binge: bool = False, t: str | None = None):
+                      binge: bool = False, shelf: str | None = None, t: str | None = None):
     # belt & suspenders: env gate for accidental prod runs, token gate so even
     # a misconfigured instance can't be used to mint sessions by strangers
     if os.environ.get("WATCHPARTY_DEV") != "1" or not _auth_ok(t):
         raise HTTPException(403, "dev endpoint disabled")
-    item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
-    if item is None:
-        raise HTTPException(404, f"not found: {title}")
-    s = await asyncio.to_thread(Session, item, show, sn, ep)
+    if shelf is not None and shelf not in ("movies", "shows"):
+        raise HTTPException(400, "shelf must be 'movies' or 'shows'")
+    if shelf is not None:
+        # Idle browse session: title/season/episode/binge are IGNORED — no
+        # media is resolved; playback happens later via the shelf UI.
+        s = Session(None, shelf=shelf)
+    else:
+        item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
+        if item is None:
+            raise HTTPException(404, f"not found: {title}")
+        s = await asyncio.to_thread(Session, item, show, sn, ep)
+        if show and binge and sn is not None and ep is not None:
+            if await _queue_season(s, show, sn, ep):
+                _ensure_queue_watchdog(s)
     SESSIONS[s.id] = s
-    if show and binge and sn is not None and ep is not None:
-        if await _queue_season(s, show, sn, ep):
-            _ensure_queue_watchdog(s)
     save_sessions()
     out = s.to_dict()
     out["host_token"] = s.host_token   # dev-only: lets tests build host links
@@ -1583,7 +1615,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             # the real handler anyway — a viewer could pause/seek EVERYONE, and
             # {"t":"end"} closed the whole party while showing only a "denied".
             if not _host_now() and t in ("play", "pause", "seek", "end", "track",
-                                          "queue_add", "queue_clear", "queue_next", "queue_remove"):
+                                          "queue_add", "queue_clear", "queue_next", "queue_remove",
+                                          "shelf_play"):
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
             changed = True
@@ -1702,6 +1735,69 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 else:
                     await ws.send_json({"type": "denied", "why": "queue"})
                 changed = False
+            elif t == "shelf_play":
+                # Host starts a title from the session's library shelf. Resolved
+                # ONLY through find_item against the server's library cache —
+                # client strings never touch the filesystem directly.
+                if not _host_now():
+                    await ws.send_json({"type": "denied", "why": "viewer"})
+                    continue
+                kind = data.get("kind")
+                title = str(data.get("title") or "")[:200]
+                try:
+                    season = int(data["season"]) if data.get("season") is not None else None
+                except (TypeError, ValueError):
+                    season = None
+                try:
+                    episode = int(data["episode"]) if data.get("episode") is not None else None
+                except (TypeError, ValueError):
+                    episode = None
+                item, show, sn, ep = await asyncio.to_thread(
+                    find_item, title, season, episode)
+                if item is None:
+                    await ws.send_json({"type": "denied", "why": "gone"})
+                    await _broadcast_chat(s, _sys_msg(s, f"😕 {title[:80]} is no longer available."))
+                    changed = False
+                else:
+                    # The same title already on this session's player: a shelf
+                    # Play click is a PLAY gesture, never a restart. Rapid
+                    # double-clicks must leave the party undisturbed — paused
+                    # resumes from the shared position, playing is a silent
+                    # no-op. Library items are cache dicts, so compare by the
+                    # item's library id, not object identity (identity does
+                    # not survive persistence reloads).
+                    same_item = bool(s.item) and bool(item) and s.item.get("id") == item.get("id")
+                    if same_item and s.state == "playing":
+                        changed = False
+                    elif same_item and s.state in ("waiting", "paused"):
+                        s.state = "playing"; s.started_at = time.time()
+                        if s.delivery != "direct":
+                            ensure_hls_runner(s, s.progress())
+                        _ensure_queue_watchdog(s)
+                        await broadcast(s)
+                        save_sessions()
+                        changed = False
+                    else:
+                        # Queue the picked title at the HEAD (same {item, show_title,
+                        # season, episode} shape as binge entries) and swap it in
+                        # place: media_gen bump, HLS wipe+re-encode, sub/audio carry,
+                        # system chat line — all existing machinery.
+                        s.queue.insert(0, {"item": item, "show_title": show,
+                                           "season": sn, "episode": ep})
+                        if show and sn is not None and ep is not None:
+                            await _queue_season(s, show, sn, ep)   # rest of the season binges
+                        await _advance_session(s)                  # broadcasts + saves
+                        # A shelf pick is a deliberate start: waiting -> playing.
+                        # (_advance_session lands 'waiting' from an idle session on
+                        # purpose; the click is the play gesture.)
+                        if s.state == "waiting" and s.item is item:
+                            s.state = "playing"; s.started_at = time.time()
+                            _ensure_queue_watchdog(s)
+                            await broadcast(s)
+                            save_sessions()
+                        elif s.queue and s.queue[0].get("item") is item:
+                            s.queue.pop(0)   # advance refused (advancing guard): undo
+                        changed = False
             elif t == "play":
                 off = data.get("offset")
                 if off is not None:
@@ -1900,6 +1996,32 @@ async def play(interaction: discord.Interaction, title: str, season: int | None 
         f"Share nothing — viewers use the link in the channel. If you want to hand over hosting: `/host @person`.",
         ephemeral=True,
     )
+
+@bot.tree.command(name="watch", description="Start a browse party: pick any movie or show live from the player page")
+@app_commands.describe(category="Which shelf the party can browse")
+async def watch(interaction: discord.Interaction, category: Literal["movies", "shows"]):
+    await interaction.response.defer(ephemeral=False)
+    for old in [x for x in SESSIONS.values() if x.channel_id == interaction.channel_id]:
+        await _end_session(old)
+    s = Session(None, shelf=category)          # no ffprobe on the idle path
+    SESSIONS[s.id] = s
+    s.channel_id = interaction.channel_id
+    s.host_user = interaction.user.id
+    save_sessions()
+    viewer_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "")
+    host_link = viewer_link + f"&h={s.host_token}"
+    shelf_label = "🎬 every movie" if category == "movies" else "📺 every show"
+    embed = discord.Embed(
+        title="🍿 Browse party is open",
+        description=(f"The host picks {shelf_label} live from the player page (☰ Library).\n\n"
+                     f"🔗 [Open the watch party (viewer)]({viewer_link})"),
+        color=0x5865F2)
+    embed.set_footer(text=f"Session {s.id} · host: {interaction.user}")
+    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(
+        f"🎬 You're the **host** of a **{category}** browse party.\n"
+        f"Open your host link, hit ☰ Library, search, press Play — everyone follows:\n{host_link}",
+        ephemeral=True)
 
 def _session_for(interaction: discord.Interaction) -> Session | None:
     for s in SESSIONS.values():
