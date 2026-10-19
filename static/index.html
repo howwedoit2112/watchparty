@@ -827,10 +827,14 @@ function applyState(s, force){
     // session must never be told to "hit Play to resume" — there is no media
     // to resume yet (library-shelf Task 6).
     if (idleBrowse) {
-      // Idle browse card (host and viewers see the same thing); joinBtn
-      // stays hidden so a bare 'play' can never set 'playing' on a
+      // Idle browse card: copy is role-aware — only the host drawer rows
+      // carry a Play button, so only the host card may promise one; the
+      // viewer variant points at 'ask the host' instead (Task 6 review).
+      // joinBtn stays hidden so a bare 'play' can never set 'playing' on a
       // media-less session (its stream would just 404).
-      overlayFor('browsing', '🍿 The party is browsing — open ☰ Library, search, press Play.');
+      overlayFor('browsing', amHost
+        ? '🍿 The party is browsing — open ☰ Library, search, press Play.'
+        : '🍿 The party is browsing — open ☰ Library to browse; ask the host to start something.');
       joinBtn.style.display = 'none';
       // Host lands straight in the shelf; viewers keep their manual ☰.
       // Reconnect-safe: this branch re-runs on every hello (renderSession
@@ -942,7 +946,10 @@ function renderSession(s){
   titleEl.textContent = label;
   document.title = label + ' — Watch Party';   // tab bar tells you what's playing
   ovTitle.textContent = '🎬 ' + label;
-  metaEl.textContent = idleBrowse ? 'Pick a title from the ☰ Library drawer to start.'
+  metaEl.textContent = idleBrowse
+    ? (amHost
+        ? 'Pick a title from the ☰ Library drawer to start.'
+        : 'Browse with the ☰ Library drawer — ask the host to start a title.')
     : (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
   clientsEl.textContent = s.clients;
   if (s.poster) { posterEl.src = s.poster + authQ; posterEl.style.display='block'; }

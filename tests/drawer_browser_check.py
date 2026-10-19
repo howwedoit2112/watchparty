@@ -131,8 +131,17 @@ PLAY_N = "document.querySelectorAll('#libList .libPlay').length"
 AUTOOPEN = ("(() => libOpen === true &&"
             "document.getElementById('libDrawer').style.display === 'block')()")
 NO_AUTOOPEN = "(() => libOpen === false)()"
-OVERLAY_BROWSING = ("(() => { const m = document.getElementById('ovMsg');"
-                    "return !!m && m.textContent.includes('The party is browsing'); })()")
+# Task 6 review: the browse card copy is host/viewer split — only the host
+# variant may promise the Play control (viewer drawer rows carry 'ask the
+# host', no Play button). Card-text checks are role-aware and match exactly.
+BROWSE_CARD_HOST = "🍿 The party is browsing — open ☰ Library, search, press Play."
+BROWSE_CARD_VIEWER = "🍿 The party is browsing — open ☰ Library to browse; ask the host to start something."
+def browsing_card(role):
+    msg = BROWSE_CARD_HOST if role == "host" else BROWSE_CARD_VIEWER
+    return ("(() => { const m = document.getElementById('ovMsg');"
+            f"return !!m && m.textContent === {json.dumps(msg)}; }})()")
+OVERLAY_BROWSING = browsing_card("host")          # host-role pages (A/E series)
+OVERLAY_BROWSING_VIEWER = browsing_card("viewer") # viewer-role pages (B series)
 JOIN_HIDDEN = "(() => document.getElementById('joinBtn').style.display === 'none')()"
 WS_UP = "(() => !!ws && ws.readyState === 1)()"
 BLIP = "(() => { try { ws.close(); } catch(e){} return true; })()"
@@ -218,7 +227,7 @@ async def main():
         check("B8 viewer auto-reconnects after ws blip", await viewer.wait_for(WS_UP, tries=30))
         check("B9 drawer stays CLOSED for viewer after reconnect", (await viewer.ev(NO_AUTOOPEN)) is True)
         check("B10 viewer drawer list repopulated after blip (>100)", await viewer.wait_for(f"{LIST_N} > 100", tries=20))
-        check("B11 browse card re-renders for viewer after reconnect", await viewer.wait_for(OVERLAY_BROWSING, tries=20))
+        check("B11 browse card re-renders for viewer after reconnect", await viewer.wait_for(OVERLAY_BROWSING_VIEWER, tries=20))
         check("B12 joinBtn stays hidden for viewer after reconnect", (await viewer.ev(JOIN_HIDDEN)) is True)
 
         # ---------- C. host presses Play on the filtered row ----------
