@@ -1,6 +1,6 @@
 """Shelf feature integration checks. Usage: shelf_check.py <auth_token> <host:port>
 Run against a WATCHPARTY_DEV=1 sandbox. Sections grow per plan task."""
-import asyncio, json, sys, requests
+import asyncio, json, sys, time, requests
 import websockets
 
 TOK = sys.argv[1]; BASE = f"http://{sys.argv[2]}"; WSB = f"ws://{sys.argv[2]}"
@@ -26,7 +26,125 @@ async def main():
     chk("shelf on GET session", g.get("shelf") == "movies")
     # --- legacy restore safety: sessions.json row without shelf survives ---
     print(f"\nMODEL: {P} pass / {F} fail")
+    await shelf_ws_section()
+    print(f"TOTAL: {P} pass / {F} fail")
     return F
+
+# ---------------------------------------------------------------- ws section
+async def _ws(sid, host_token=None):
+    url = f"{WSB}/ws/{sid}?t={TOK}" + (f"&h={host_token}" if host_token else "")
+    return await websockets.connect(url)
+
+async def _recv_type(ws, want, timeout=8.0):
+    """First message of type `want`. The join handshake sends hello (+ a
+    viewers broadcast) BEFORE any reply to a message we send, and advance
+    pushes state/chat frames — so filtering by type is the only reliable way
+    to match a reply. Returns {} on timeout: a missing reply reads as FAIL
+    instead of crashing the suite mid-section."""
+    end = time.time() + timeout
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return {}
+        try:
+            m = json.loads(await asyncio.wait_for(ws.recv(), left))
+        except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+            return {}
+        if m.get("type") == want:
+            return m
+
+# Titles chosen from the sandbox library_cache.json (1282 movies / 381 shows):
+# "Tenet" resolves via find_item's startswith pass to the movie "Tenet (2020)"
+# (title = folder name minus the {tmdb-...} tag). "3 Body Problem" is a show
+# whose S1 on the NAS holds 7 files STARTING AT E02 "Red Coast" (E01 is not in
+# the library) — find_item must land on the first *available* episode.
+SHOW = "3 Body Problem"
+
+async def shelf_ws_section():
+    # title is a REQUIRED query param of /api/dev/session even for shelf
+    # sessions (it is ignored when shelf is set) — pass a throwaway.
+    r = requests.post(f"{BASE}/api/dev/session", params={"title": "shelf", "shelf": "movies", "t": TOK})
+    sid, ht = r.json()["id"], r.json()["host_token"]
+    # viewer shelf_play -> denied AND inert (session unchanged)
+    async with await _ws(sid) as vw:
+        await vw.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
+        m = await _recv_type(vw, "denied", 5)
+        chk("viewer shelf_play denied", m.get("type") == "denied" and m.get("why") == "viewer", str(m))
+    g = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+    chk("viewer shelf_play inert", g["state"] == "waiting" and g["title"] is None)
+    # idle browse session advertises stream:/api/stream/<sid> but has item=None;
+    # the stream endpoint must answer 404, not TypeError->500
+    r2 = requests.get(f"{BASE}/api/stream/{sid}", params={"t": TOK})
+    chk("idle stream 404 not 500", r2.status_code == 404, str(r2.status_code))
+    # host plays a movie from idle
+    async with await _ws(sid, ht) as hs:
+        await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
+        seen = {}
+        end = time.time() + 30            # ffprobe of the movie happens in the handler
+        while time.time() < end:
+            try:
+                m = json.loads(await asyncio.wait_for(hs.recv(), end - time.time()))
+            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                break
+            seen[m.get("type")] = m
+            ses = m.get("session") or {}
+            if ses.get("state") == "playing" and str(ses.get("title") or "").startswith("Tenet"):
+                break
+        st = (seen.get("state") or {}).get("session") or {}
+        chk("host shelf_play starts media",
+            st.get("state") == "playing" and str(st.get("title") or "").startswith("Tenet"),
+            str(seen.get("denied") or ""))
+        # NOTE: read the session while the host socket is still open. The
+        # existing freeze-on-last-leave (playing->paused when the last
+        # connection drops) is pre-existing party logic — checking after the
+        # async-with closes would assert against that freeze, not shelf_play.
+        g = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+        chk("idle browse -> playing", g["state"] == "playing" and g["duration"] > 0, g["state"])
+    # double-click while advancing: second is a silent no-op, party survives
+    async with await _ws(sid, ht) as hs:
+        await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
+        await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
+        g2 = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+        chk("double shelf_play no crash", g2["state"] in ("playing", "waiting"), g2["state"])
+    # unknown title -> denied why:"gone"
+    async with await _ws(sid, ht) as hs:
+        await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "ZZZ not a movie ZZZ"}))
+        m = await _recv_type(hs, "denied", 5)
+        chk("unknown title gone", m.get("type") == "denied" and m.get("why") == "gone", str(m))
+    # shows ride the same handler on a FRESH idle session: resolves through
+    # find_item (season/episode optional -> first available) and the rest of
+    # the season lands behind the picked episode. s.item is None here, which
+    # is exactly the path _queue_season used to crash on.
+    r3 = requests.post(f"{BASE}/api/dev/session", params={"title": "shelf", "shelf": "shows", "t": TOK})
+    sid2, ht2 = r3.json()["id"], r3.json()["host_token"]
+    async with await _ws(sid2, ht2) as hs2:
+        await hs2.send(json.dumps({"t": "shelf_play", "kind": "show", "title": SHOW}))
+        end = time.time() + 45            # ffprobe + season queue walk
+        landed = {}
+        while time.time() < end:
+            try:
+                m = json.loads(await asyncio.wait_for(hs2.recv(), end - time.time()))
+            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                break
+            landed[m.get("type")] = m
+            ses = m.get("session") or {}
+            if ses.get("state") == "playing" and ses.get("show") == SHOW:
+                break
+        g3 = requests.get(f"{BASE}/api/session/{sid2}", params={"t": TOK}).json()
+        chk("shelf_play show from idle",
+            g3["state"] == "playing" and g3["show"] == SHOW and g3["season"] == 1
+            and g3["episode"] == 2,
+            str(landed.get("denied") or f"{g3['state']} S{g3['season']}E{g3['episode']}"))
+        chk("show seasons binge behind", len(g3["queue"]) >= 1, f"queue={len(g3['queue'])}")
+    # cleanup: end both test sessions so the detached sandbox keeps no live
+    # HLS runners or clock-advancing sessions behind us
+    async with await _ws(sid2, ht2) as hs2:
+        await hs2.send(json.dumps({"t": "end"}))
+    async with await _ws(sid, ht) as hs:
+        await hs.send(json.dumps({"t": "end"}))
+    ok_end = (requests.get(f"{BASE}/api/session/{sid2}", params={"t": TOK}).status_code == 404
+              and requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).status_code == 404)
+    chk("test sessions ended", ok_end)
 
 if __name__ == "__main__":
     sys.exit(asyncio.run(main()))

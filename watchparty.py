@@ -771,7 +771,9 @@ async def _queue_season(s: Session, show, season, from_episode=None) -> int:
         frm = int(from_episode) if from_episode is not None else None
     except (TypeError, ValueError):
         frm = None
-    have = {s.item.get("id")} | {x["item"].get("id") for x in s.queue}
+    # s.item is None on an idle shelf-browse session — read it defensively
+    # or the first shelf show-play would AttributeError before ever starting.
+    have = {(s.item or {}).get("id")} | {x["item"].get("id") for x in s.queue}
     added = 0
     for e in sorted(eps, key=lambda e: e.get("episode", 0)):
         if frm is not None and (e.get("episode") or 0) <= frm:
@@ -1258,6 +1260,10 @@ async def stream(sid: str, t: str | None = None):
     s = SESSIONS.get(sid)
     if not s:
         raise HTTPException(404, "no such session")
+    if not s.item:
+        # Idle shelf-browse session: no media resolved yet. The client must
+        # get a clean 404, not a TypeError on s.item["file"] -> 500.
+        raise HTTPException(404, "no media loaded")
     path = Path(s.item["file"])
     if not path.is_file():
         raise HTTPException(404, "media file missing")
@@ -1604,7 +1610,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             # the real handler anyway — a viewer could pause/seek EVERYONE, and
             # {"t":"end"} closed the whole party while showing only a "denied".
             if not _host_now() and t in ("play", "pause", "seek", "end", "track",
-                                          "queue_add", "queue_clear", "queue_next", "queue_remove"):
+                                          "queue_add", "queue_clear", "queue_next", "queue_remove",
+                                          "shelf_play"):
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
             changed = True
@@ -1723,6 +1730,69 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 else:
                     await ws.send_json({"type": "denied", "why": "queue"})
                 changed = False
+            elif t == "shelf_play":
+                # Host starts a title from the session's library shelf. Resolved
+                # ONLY through find_item against the server's library cache —
+                # client strings never touch the filesystem directly.
+                if not _host_now():
+                    await ws.send_json({"type": "denied", "why": "viewer"})
+                    continue
+                kind = data.get("kind")
+                title = str(data.get("title") or "")[:200]
+                try:
+                    season = int(data["season"]) if data.get("season") is not None else None
+                except (TypeError, ValueError):
+                    season = None
+                try:
+                    episode = int(data["episode"]) if data.get("episode") is not None else None
+                except (TypeError, ValueError):
+                    episode = None
+                item, show, sn, ep = await asyncio.to_thread(
+                    find_item, title, season, episode)
+                if item is None:
+                    await ws.send_json({"type": "denied", "why": "gone"})
+                    await _broadcast_chat(s, _sys_msg(s, f"😕 {title[:80]} is no longer available."))
+                    changed = False
+                else:
+                    # The same title already on this session's player: a shelf
+                    # Play click is a PLAY gesture, never a restart. Rapid
+                    # double-clicks must leave the party undisturbed — paused
+                    # resumes from the shared position, playing is a silent
+                    # no-op. Library items are cache dicts, so compare by the
+                    # item's library id, not object identity (identity does
+                    # not survive persistence reloads).
+                    same_item = bool(s.item) and bool(item) and s.item.get("id") == item.get("id")
+                    if same_item and s.state == "playing":
+                        changed = False
+                    elif same_item and s.state in ("waiting", "paused"):
+                        s.state = "playing"; s.started_at = time.time()
+                        if s.delivery != "direct":
+                            ensure_hls_runner(s, s.progress())
+                        _ensure_queue_watchdog(s)
+                        await broadcast(s)
+                        save_sessions()
+                        changed = False
+                    else:
+                        # Queue the picked title at the HEAD (same {item, show_title,
+                        # season, episode} shape as binge entries) and swap it in
+                        # place: media_gen bump, HLS wipe+re-encode, sub/audio carry,
+                        # system chat line — all existing machinery.
+                        s.queue.insert(0, {"item": item, "show_title": show,
+                                           "season": sn, "episode": ep})
+                        if show and sn is not None and ep is not None:
+                            await _queue_season(s, show, sn, ep)   # rest of the season binges
+                        await _advance_session(s)                  # broadcasts + saves
+                        # A shelf pick is a deliberate start: waiting -> playing.
+                        # (_advance_session lands 'waiting' from an idle session on
+                        # purpose; the click is the play gesture.)
+                        if s.state == "waiting" and s.item is item:
+                            s.state = "playing"; s.started_at = time.time()
+                            _ensure_queue_watchdog(s)
+                            await broadcast(s)
+                            save_sessions()
+                        elif s.queue and s.queue[0].get("item") is item:
+                            s.queue.pop(0)   # advance refused (advancing guard): undo
+                        changed = False
             elif t == "play":
                 off = data.get("offset")
                 if off is not None:
