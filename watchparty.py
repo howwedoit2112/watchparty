@@ -370,7 +370,7 @@ SESSION_CHAT: dict[str, list] = {}  # sid -> recent chat messages (max 100)
 SESSION_VIEWERS: dict[str, dict[str, dict]] = {}
 
 class Session:
-    def __init__(self, item, show_title=None, season=None, episode=None):
+    def __init__(self, item, show_title=None, season=None, episode=None, shelf=None):
         self.id = uuid.uuid4().hex[:8]
         self.item = item
         self.show_title = show_title
@@ -383,14 +383,22 @@ class Session:
         self.offset = 0.0
         self.duration = 0.0
         self.channel_id = None
-        p = probe_media(item["file"])
-        self.delivery = p["delivery"]         # direct | remux | transcode
-        self.copy_video = p["copy_video"]
-        self.copy_audio = p["copy_audio"]
-        self.duration = p["duration"]
-        # ---- track selection (host-controlled, session-wide) ----------------
-        self.audio_tracks = p.get("audio_tracks", [])
-        self.sub_tracks = p.get("sub_tracks", [])
+        self.shelf = shelf                      # "movies" | "shows" | None (browse session)
+        if item is None:
+            # Browse session: no media yet. duration 0 keeps the sweeper's
+            # auto-end guard (s.duration > 0) from ever firing on an idle shelf.
+            self.delivery = "direct"; self.copy_video = False; self.copy_audio = False
+            self.duration = 0.0
+            self.audio_tracks = []; self.sub_tracks = []
+        else:
+            p = probe_media(item["file"])
+            self.delivery = p["delivery"]         # direct | remux | transcode
+            self.copy_video = p["copy_video"]
+            self.copy_audio = p["copy_audio"]
+            self.duration = p["duration"]
+            # ---- track selection (host-controlled, session-wide) ----------------
+            self.audio_tracks = p.get("audio_tracks", [])
+            self.sub_tracks = p.get("sub_tracks", [])
         self.audio_track = 0                  # ORDINAL within audio_tracks, not stream index
         self.sub_choice = "off"               # "off" | {"kind":"text","ord":n} | {"kind":"burn","ord":n}
         self.track_gen = 0                    # bumped on change -> invalidates HLS
@@ -463,10 +471,11 @@ class Session:
         stream = f"/api/stream/{self.id}" if self.delivery == "direct" else f"/api/hls/{self.id}/index.m3u8"
         return {
             "id": self.id,
-            "title": self.item["title"],
+            "title": self.item["title"] if self.item else None,
             "show": self.show_title,
             "season": self.season,
             "episode": self.episode,
+            "shelf": getattr(self, "shelf", None),
             "state": self.state,
             "offset": self.offset,
             "started_wall": self.started_at,
@@ -481,8 +490,8 @@ class Session:
             # got and a wait on it deadlocks.
             "encoded_end": (hls_playable_end(self) if self.delivery != "direct" else self.duration),
             "stream": stream,
-            "poster": f"/api/poster/{self.id}" if self.item.get("poster") else None,
-            "subs": self.item.get("subs", []),
+            "poster": (f"/api/poster/{self.id}" if self.item and self.item.get("poster") else None),
+            "subs": self.item.get("subs", []) if self.item else [],
             "tracks": self.tracks_payload(),
             "track_gen": self.track_gen,
             # getattr defaults: to_dict() is the serializer behind EVERY
@@ -538,6 +547,7 @@ def _session_to_disk(s: Session) -> dict:
             for q in s.queue
         ],
         "media_gen": s.media_gen,
+        "shelf": getattr(s, "shelf", None),
     }
 
 def save_sessions():
@@ -588,6 +598,10 @@ def load_sessions():
             q = d.get("queue")
             s.queue = [x for x in q if isinstance(x, dict) and x.get("item")] if isinstance(q, list) else []
             s.media_gen = int(d.get("media_gen", 0) or 0)
+            # Shelf is optional: a sessions.json row from an older build has no
+            # such key — None means a normal media session (same defense as
+            # host_token above).
+            s.shelf = d.get("shelf") or None
             s.advancing = False
             s.qwd_task = None
             s.burn_gen = -1                    # never trust a restored burn encode
@@ -1506,19 +1520,26 @@ async def api_chat(sid: str, t: str | None = None):
 
 @app.post("/api/dev/session")
 async def dev_session(title: str, season: int | None = None, episode: int | None = None,
-                      binge: bool = False, t: str | None = None):
+                      binge: bool = False, shelf: str | None = None, t: str | None = None):
     # belt & suspenders: env gate for accidental prod runs, token gate so even
     # a misconfigured instance can't be used to mint sessions by strangers
     if os.environ.get("WATCHPARTY_DEV") != "1" or not _auth_ok(t):
         raise HTTPException(403, "dev endpoint disabled")
-    item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
-    if item is None:
-        raise HTTPException(404, f"not found: {title}")
-    s = await asyncio.to_thread(Session, item, show, sn, ep)
+    if shelf is not None and shelf not in ("movies", "shows"):
+        raise HTTPException(400, "shelf must be 'movies' or 'shows'")
+    if shelf is not None:
+        # Idle browse session: title/season/episode/binge are IGNORED — no
+        # media is resolved; playback happens later via the shelf UI.
+        s = Session(None, shelf=shelf)
+    else:
+        item, show, sn, ep = await asyncio.to_thread(find_item, title, season, episode)
+        if item is None:
+            raise HTTPException(404, f"not found: {title}")
+        s = await asyncio.to_thread(Session, item, show, sn, ep)
+        if show and binge and sn is not None and ep is not None:
+            if await _queue_season(s, show, sn, ep):
+                _ensure_queue_watchdog(s)
     SESSIONS[s.id] = s
-    if show and binge and sn is not None and ep is not None:
-        if await _queue_season(s, show, sn, ep):
-            _ensure_queue_watchdog(s)
     save_sessions()
     out = s.to_dict()
     out["host_token"] = s.host_token   # dev-only: lets tests build host links
