@@ -3,6 +3,9 @@ Run against a WATCHPARTY_DEV=1 sandbox. Sections grow per plan task."""
 import asyncio, json, sys, time, requests
 import websockets
 
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+import sandbox_ctl as ctl  # shared PID-matched sandbox restart helpers
+
 TOK = sys.argv[1]; BASE = f"http://{sys.argv[2]}"; WSB = f"ws://{sys.argv[2]}"
 P = F = 0
 def chk(name, ok, detail=""):
@@ -28,6 +31,7 @@ async def main():
     print(f"\nMODEL: {P} pass / {F} fail")
     await shelf_ws_section()
     library_section()
+    await legacy_row_section()
     print(f"TOTAL: {P} pass / {F} fail")
     return F
 
@@ -161,6 +165,23 @@ async def shelf_ws_section():
         await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "ZZZ not a movie ZZZ"}))
         m = await _recv_type(hs, "denied", 5)
         chk("unknown title gone", m.get("type") == "denied" and m.get("why") == "gone", str(m))
+    # hostile/unknown title with unicode + quotes + pipe (deferred from the
+    # shelf_play review): the string is ONE opaque query for find_item — no
+    # quoting/escaping games, no filesystem touch. Must land on the miss path:
+    # denied why:"gone", chat sys-line only, media state byte-identical.
+    HOSTILE = 'Tenet "2020" | 测试'
+    async with await _ws(sid, ht) as hs:
+        pre = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+        await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": HOSTILE}))
+        m = await _recv_type(hs, "denied", 5)
+        chk("hostile title denied gone", m.get("type") == "denied" and m.get("why") == "gone", str(m))
+        post = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+        chk("hostile title media inert",
+            all(pre.get(k) == post.get(k) for k in ("state", "title", "media_gen", "season", "episode")),
+            f"{pre['state']}/{pre['title']} -> {post['state']}/{post['title']} mg {pre['media_gen']}->{post['media_gen']}")
+        chat = requests.get(f"{BASE}/api/chat/{sid}", params={"t": TOK}).json()
+        chk("hostile title sys-line",
+            any("no longer available" in str(msg.get("text", "")) for msg in chat.get("messages", [])))
     # shows ride the same handler on a FRESH idle session: resolves through
     # find_item (season/episode optional -> first available) and the rest of
     # the season lands behind the picked episode. s.item is None here, which
@@ -195,6 +216,57 @@ async def shelf_ws_section():
     ok_end = (requests.get(f"{BASE}/api/session/{sid2}", params={"t": TOK}).status_code == 404
               and requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).status_code == 404)
     chk("test sessions ended", ok_end)
+
+
+# ---------------------------------------------------------------- legacy rows
+async def legacy_row_section():
+    """sessions.json rows that predate the shelf key must survive a boot:
+    strip 'shelf' from a shelf row and clone the row WITHOUT the key at all,
+    restart the sandbox (PID-matched kill), and assert both load with
+    shelf=None over a healthy ws handshake with zero traceback (deferred from
+    the shelf-model review). Ends its own sessions and leaves the sandbox
+    running on head code for the suites that follow."""
+    r = requests.post(f"{BASE}/api/dev/session", params={"title": "legacy", "shelf": "movies", "t": TOK})
+    s = r.json()
+    sid, htok = s["id"], s["host_token"]
+    rows = json.loads(ctl.SESSIONS_JSON.read_text(encoding="utf-8"))
+    row = next((x for x in rows if x.get("id") == sid), None)
+    chk("legacy: shelf row hit disk", bool(row) and row.get("shelf") == "movies")
+    if row is None:
+        chk("legacy: abort (no disk row)", False)
+        return
+    # clone minus the key entirely (a true pre-shelf row), then strip the key
+    # from the live row; kill BEFORE editing so no server write can race.
+    legacy = {k: v for k, v in row.items() if k != "shelf"}
+    legacy["id"] = "legacy-shelfless-row"
+    killed = ctl.kill_server()
+    chk("legacy: server killed PID-matched", bool(killed), ",".join(killed))
+    row.pop("shelf")
+    rows.append(legacy)
+    ctl.SESSIONS_JSON.write_text(json.dumps(rows), encoding="utf-8")
+    chk("legacy: server restarted LISTENING", ctl.start_server())
+    sess = requests.get(f"{BASE}/api/sessions", params={"t": TOK}).json()
+    by = {x["id"]: x for x in sess}
+    chk("legacy row key-stripped shelf=None", sid in by and by[sid].get("shelf") is None, by.get(sid, {}).get("state"))
+    chk("legacy row key-missing loads", "legacy-shelfless-row" in by
+        and by["legacy-shelfless-row"].get("shelf") is None, by.get("legacy-shelfless-row", {}).get("state"))
+    errtxt = ctl.ERR_LOG.read_text(encoding="utf-8", errors="replace")
+    chk("legacy boot: no traceback", "Traceback" not in errtxt and "load_sessions failed" not in errtxt,
+        errtxt.strip()[-200:] if errtxt.strip() else "")
+    # the restored rows must serve a real ws handshake, host-capable (the
+    # host_token survived on disk exactly as load_sessions intends)
+    async with await _ws(sid, htok) as hs:
+        hello = await _recv_type(hs, "hello", 8)
+        chk("legacy row ws hello host-capable", hello.get("host") is True)
+        await hs.send(json.dumps({"t": "end"}))
+    async with await _ws("legacy-shelfless-row", htok) as hs2:
+        hello2 = await _recv_type(hs2, "hello", 8)
+        chk("shelfless row ws hello", hello2.get("session") is not None)
+        await hs2.send(json.dumps({"t": "end"}))
+    await asyncio.sleep(1.0)
+    gone = (requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).status_code == 404
+            and requests.get(f"{BASE}/api/session/legacy-shelfless-row", params={"t": TOK}).status_code == 404)
+    chk("legacy test sessions ended", gone)
 
 if __name__ == "__main__":
     sys.exit(asyncio.run(main()))

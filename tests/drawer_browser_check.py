@@ -24,10 +24,23 @@ Launches two real Chrome instances (headless=new, CDP 9251 host / 9252 viewer;
      auto-reconnect brings the card AND the drawer back (host-only auto-open,
      list repopulated), then the hamburger closes it again cleanly (no
      double-toggle wedging).
+  F. unicode/special-char row safety E2E: a synthetic library item with unicode
+     + quotes + angle brackets + pipe injected into libData renders as a plain
+     text span (byte-for-byte textContent, no stray nodes, embedded <script>
+     inert); its Play click is denied why:"gone" IN THE BROWSER'S OWN FRAME and
+     the session stays idle.
+  G. demote re-gate E2E: host tab open with Play buttons -> host_token rotated
+     on disk + sandbox restart (the state change Discord /host makes) -> the
+     tab auto-reconnects as a viewer WITHOUT page reload: drawer stays open but
+     re-gated to 0 .libPlay + 'ask the host', stale token denied per-message,
+     new token controls the session.
 """
 import asyncio, json, os, shutil, subprocess, sys, urllib.parse, urllib.request
 
 import websockets
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sandbox_ctl as ctl  # PID-matched sandbox restart helpers (never /IM kills)
 
 TOK = sys.argv[1] if len(sys.argv) > 1 else open(
     os.path.join(os.environ["LOCALAPPDATA"], "hermes", "cache", "scratch",
@@ -165,6 +178,27 @@ def click_row_play(substr):
 def get_state(sid):
     return api("GET", f"/api/session/{sid}?t={TOK}")
 
+def api_ok_404(path):
+    """True when the API answers 404 for this path (session gone)."""
+    import urllib.error
+    try:
+        api("GET", path)
+        return False
+    except urllib.error.HTTPError as e:
+        return e.code == 404
+
+async def end_session(sid, htok):
+    """End a session as its host (raw ws, same protocol the UI uses)."""
+    try:
+        async with await websockets.connect(f"ws://{BASE}/ws/{sid}?t={TOK}&h={htok}") as ws:
+            await ws.send(json.dumps({"t": "end"}))
+            try:
+                await asyncio.wait_for(ws.recv(), 5)
+            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                pass
+    except Exception:
+        pass
+
 async def wait_state(cdp_ready, sid, pred, tries=60):
     for _ in range(tries):
         try:
@@ -288,6 +322,166 @@ async def main():
         check("E10 hamburger closes the re-derived drawer cleanly", closed == "none", closed)
         err = await host.ev("document.getElementById('err').textContent")
         check("E11 no error banner after reconnect", not err, err)
+
+        # ---------- F. unicode/special-char drawer row safety (E2E) ----------
+        # A synthetic library item with unicode + quotes + angle brackets + a
+        # pipe goes straight into the page's libData and re-renders: the row
+        # must stay a plain text span + Play button (textContent byte-for-byte,
+        # no HTML interpretation, no stray nodes, the embedded <script> must
+        # never become scriptable), and its Play click must hit find_item's
+        # miss path server-side: the browser's own ws frame says denied
+        # why:"gone" and the session stays idle.
+        NASTY = '测试 «Test» "2020" <script>alert(1)</scr' + 'ipt> | ZZZ'
+        sess4 = mint("movies")
+        sid4, htok4 = sess4["id"], sess4["host_token"]
+        print(f"[nasty-row session] {sid4}", flush=True)
+        await host.open(f"http://{BASE}/?s={sid4}&t={TOK}&h={htok4}")
+        check("F1 host drawer auto-opened (nasty section)", await host.wait_for(AUTOOPEN))
+        check("F2 >100 rows before injection", await host.wait_for(f"{ROWS_N} > 100", tries=30))
+        scripts_before = await host.ev("document.querySelectorAll('script').length")
+        # alert trap: the title embeds <script>alert(1)</script> — if any sink
+        # ever interprets it, this fires and we record it.
+        await host.ev("(() => { window.__alert_fired = false; window.alert = () => { window.__alert_fired = true; }; return true; })()")
+        # wrap the live ws so the browser's OWN denied frame is observable
+        await host.ev("(() => { window.__frames = []; const orig = ws.onmessage;"
+                      " ws.onmessage = (e) => { try { window.__frames.push(JSON.parse(e.data)); } catch (_) {}"
+                      " if (orig) orig(e); }; return true; })()")
+        inj = await host.ev(f"(() => {{ libData.movies.unshift({{ title: {json.dumps(NASTY)},"
+                            f" id: 'wp-nasty-test' }}); renderLibList('');"
+                            f" return libData.movies[0].title === {json.dumps(NASTY)}; }})()")
+        check("F3 synthetic nasty title injected + re-rendered", inj is True)
+        row_txt = await host.ev("(() => { const r = document.querySelector('#libList .libRow');"
+                                " return r ? r.textContent : null; })()")
+        check("F4 first row textContent byte-for-byte exact", row_txt == NASTY + "▶", row_txt)
+        span_txt = await host.ev("(() => { const s = document.querySelector('#libList .libRow span');"
+                                 " return s ? s.textContent : null; })()")
+        check("F5 title span exact, no HTML interpretation", span_txt == NASTY)
+        struct = await host.ev("(() => { const r = document.querySelector('#libList .libRow');"
+                               " const s = r.querySelector('span');"
+                               " return JSON.stringify({kids: r.children.length, spanKids: s.childNodes.length,"
+                               " textNode: !!(s.firstChild && s.firstChild.nodeType === 3),"
+                               " stray: !!r.querySelector('script,b,i,a,font,div,span[class]'),"
+                               " scripts: document.querySelectorAll('script').length}); })()")
+        st = json.loads(struct) if isinstance(struct, str) else {}
+        check("F6 row = span+Play only, no stray nodes",
+              st.get("kids") == 2 and st.get("spanKids") == 1 and st.get("textNode")
+              and not st.get("stray"), struct)
+        check("F7 document <script> count unchanged", st.get("scripts") == scripts_before,
+              f"{scripts_before}->{st.get('scripts')}")
+        pre4 = get_state(sid4)
+        clicked = await host.ev("(() => { const b = document.querySelector('#libList .libRow button.libPlay');"
+                                " if (!b) return 'no-button'; b.click(); return 'clicked'; })()")
+        check("F8 nasty Play click dispatched", clicked == "clicked", clicked)
+        frames_ok, denied_whys = False, []
+        for _ in range(20):
+            denied_whys = await host.ev("(() => window.__frames.filter(f => f.type === 'denied').map(f => f.why))()")
+            if isinstance(denied_whys, list) and "gone" in denied_whys:
+                frames_ok = True
+                break
+            await asyncio.sleep(0.5)
+        check("F9 server denies nasty Play (browser frame denied/gone)", frames_ok, denied_whys)
+        post4 = get_state(sid4)
+        check("F10 session stays idle after nasty Play",
+              post4["state"] == "waiting" and post4["title"] is None
+              and post4["media_gen"] == pre4["media_gen"],
+              {k: post4.get(k) for k in ("state", "title", "media_gen")})
+        check("F11 embedded alert never fired", (await host.ev("window.__alert_fired")) is False)
+        chat4 = api("GET", f"/api/chat/{sid4}?t={TOK}")
+        check("F12 'no longer available' sys-line carries the nasty text",
+              any("no longer available" in str(m.get("text", "")) and "测试" in str(m.get("text", ""))
+                  for m in chat4.get("messages", [])))
+
+        # ---------- G. demote re-gate E2E (host drawer -> viewer, no reload) ----------
+        # The literal {type:'demoted'} frame is sent only by Discord /host, so
+        # this drives the SAME state change the command makes: host_token
+        # rotation (rotate on disk + restart to load it back). The host tab is
+        # open with the drawer showing Play buttons; after the restart its
+        # auto-reconnect presents the now-stale &h= token, hello says host:false,
+        # and applyHostUI() must re-gate the already-open drawer to 0 .libPlay
+        # controls + the viewer hint, WITHOUT any page reload.
+        sess5 = mint("movies")
+        sid5, htok5 = sess5["id"], sess5["host_token"]
+        print(f"[demote session] {sid5}", flush=True)
+        await host.open(f"http://{BASE}/?s={sid5}&t={TOK}&h={htok5}")
+        check("G1 host drawer auto-opened (demote session)", await host.wait_for(AUTOOPEN))
+        plays_before = await host.ev(PLAY_N)
+        check("G2 >100 rows + Play buttons before demote",
+              await host.wait_for(f"{ROWS_N} > 100", tries=30)
+              and isinstance(plays_before, int) and plays_before > 0, plays_before)
+        await host.ev("(() => { window.__no_reload = 'wp-demote-e2e'; return true; })()")
+        # Hygiene first: end every earlier session of this run so the restart
+        # restores ONLY sid5 — a boot restoring binge queues (sid2) touches the
+        # cold NAS drive and delays uvicorn binding past the reconnect budget.
+        for esid, etok in ((sid, htok), (sid2, htok2), (sid3, htok3), (sid4, htok4)):
+            await end_session(esid, etok)
+        await asyncio.sleep(1.0)
+        rows = json.loads(ctl.SESSIONS_JSON.read_text(encoding="utf-8"))
+        row5 = next((x for x in rows if x.get("id") == sid5), None)
+        if row5 is None:
+            check("G3 demote session row on disk", False)
+        else:
+            strays = [x.get("id") for x in rows if x.get("id") != sid5]
+            check("G3 demote session row on disk", row5.get("host_token") == htok5,
+                  f"strays dropped for a deterministic boot: {strays}")
+            new_tok = "e2e" + format(os.getpid(), "06x") + "dead"   # the rotated token
+            ctl.kill_server()                 # rotate while NO server can re-save
+            row5["host_token"] = new_tok
+            # rewrite keeps ONLY the demote session: a boot that restores
+            # another suite's binge queue touches the cold NAS drive and can
+            # delay uvicorn binding past the browser's reconnect budget.
+            ctl.SESSIONS_JSON.write_text(json.dumps([row5]), encoding="utf-8")
+            check("G4 sandbox restarted LISTENING", ctl.start_server())
+            # reconnect lands as a demoted viewer (readyState 1 AND amHost flipped)
+            check("G5 host tab auto-reconnects demoted, no reload needed",
+                  await host.wait_for("(() => !!ws && ws.readyState === 1 && amHost === false)()", tries=45))
+            check("G6 no page reload (window marker intact)",
+                  (await host.ev("window.__no_reload")) == "wp-demote-e2e")
+            check("G7 amHost flipped to viewer", (await host.ev("amHost === false")) is True)
+            disp = await host.ev("document.getElementById('libDrawer').style.display")
+            check("G8 drawer stays OPEN after demote (session still browses)", disp == "block", disp)
+            plays_after = await host.ev(PLAY_N)
+            check("G9 drawer re-gated: 0 Play buttons after demote", plays_after == 0, f"libPlay={plays_after}")
+            hint = await host.ev("document.getElementById('libList').textContent.includes('ask the host')")
+            check("G10 rows now carry the 'ask the host' viewer hint", hint is True)
+            mode = await host.ev("document.getElementById('modeHint').textContent")
+            check("G11 modeHint switched to viewer copy", isinstance(mode, str) and "Viewer mode" in mode, mode)
+            check("G12 browse card re-renders with viewer copy",
+                  await host.wait_for(OVERLAY_BROWSING_VIEWER, tries=20))
+            # server side: the stale host token is dead per-message (the exact
+            # guarantee _host_now() makes after a /host transfer)
+            stale = await websockets.connect(f"ws://{BASE}/ws/{sid5}?t={TOK}&h={htok5}")
+            try:
+                await stale.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
+                why = None
+                loop = asyncio.get_running_loop()
+                end = loop.time() + 8
+                while why is None and loop.time() < end:
+                    try:
+                        m = json.loads(await asyncio.wait_for(stale.recv(), 2))
+                    except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                        break
+                    if m.get("type") == "denied":
+                        why = m.get("why")
+                check("G13 stale host token denied why:viewer per-message", why == "viewer", why)
+            finally:
+                await stale.close()
+            s5 = get_state(sid5)
+            check("G14 stale token left media untouched (session still idle browse)",
+                  s5["state"] == "waiting" and s5["title"] is None and s5.get("shelf") == "movies",
+                  {k: s5.get(k) for k in ("state", "title", "shelf")})
+            # the NEW host token works — proof the rotation is authoritative
+            endws = await websockets.connect(f"ws://{BASE}/ws/{sid5}?t={TOK}&h={new_tok}")
+            try:
+                await endws.send(json.dumps({"t": "end"}))
+                try:
+                    await asyncio.wait_for(endws.recv(), 5)
+                except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                    pass
+            finally:
+                await endws.close()
+            await asyncio.sleep(1.0)
+            check("G15 new host token controls the session (ended)",
+                  api_ok_404(f"/api/session/{sid5}?t={TOK}"))
     finally:
         await host.stop()
         await viewer.stop()
