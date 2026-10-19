@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0b0d12">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='18' fill='%230b0d12'/%3E%3Cpath d='M35 28 L74 50 L35 72 Z' fill='%235865F2'/%3E%3C/svg%3E">
 <title>Watch Party</title>
 <style>
   :root { --bg:#0b0d12; --panel:#141824; --accent:#5865F2; --ok:#3ba55d; --warn:#f0b232; --text:#e6e9f0; --dim:#8b93a7; }
@@ -38,6 +40,9 @@
   .hint { color:var(--dim); font-size:12px; margin-top:8px; }
   .spinner { width:38px; height:38px; border:4px solid #2a3346; border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; }
   @keyframes spin { to { transform:rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation:none; } .btn { transition:none; } .rail-fill { transition:none; } }
+  /* subtitle cues readable on any footage, consistent across browsers */
+  video::cue { background: rgba(0,0,0,.75); }
   .tracks { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:10px; }
   .tracks label { color:var(--dim); font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
   .tracks select { background:var(--panel); color:var(--text); border:1px solid #2a3346; border-radius:8px; padding:7px 10px; font-size:13px; max-width:260px; }
@@ -120,7 +125,7 @@
   <div class="main-col">
 
   <div class="stage" id="stage">
-    <video id="video" controls playsinline preload="auto"></video>
+    <video id="video" controls playsinline preload="auto" aria-label="Watch Party video player"></video>
     <div id="overlay" class="overlay">
       <h2 id="ovTitle">🎬 Watch Party</h2>
       <p id="ovMsg">Connecting to the watch party…</p>
@@ -133,6 +138,7 @@
     <button id="rwBtn" class="btn ghost">⏪ 10s</button>
     <button id="ffBtn" class="btn ghost">30s ⏩</button>
     <button id="fsBtn" class="btn ghost">⛶ Fullscreen</button>
+    <button id="pipBtn" class="btn ghost" style="display:none">🔼 PiP</button>
     <button id="resyncBtn" class="btn ghost">↻ Re-sync</button>
     <span class="count"><b id="clients">0</b> watching</span>
     <span id="bufferState" class="hint"></span>
@@ -160,11 +166,11 @@
     </div>
     <div class="watching" id="watchingBox">
       <span class="watching-label">👀 Watching now <b id="watchingCount">0</b></span>
-      <div class="viewer-chips" id="viewerChips"></div>
+      <div class="viewer-chips" id="viewerChips" aria-live="polite" aria-label="Viewers in the party"></div>
     </div>
-    <div class="chat-messages" id="chatMessages"></div>
+    <div class="chat-messages" id="chatMessages" role="log" aria-live="polite" aria-label="Party chat"></div>
     <form class="chat-input-row" id="chatForm">
-      <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200">
+      <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200" aria-label="Chat message">
       <button type="submit" class="btn ghost chat-send">Send</button>
     </form>
   </div>
@@ -207,7 +213,8 @@ const params = new URLSearchParams(location.search);
 const sid = params.get('s');
 const tok = params.get('t');
 const hostTok = params.get('h');
-const authQ = ('?' + [tok ? `t=${encodeURIComponent(tok)}` : '', hostTok ? `h=${encodeURIComponent(hostTok)}` : ''].filter(Boolean).join('&'));
+const authParts = [tok ? `t=${encodeURIComponent(tok)}` : '', hostTok ? `h=${encodeURIComponent(hostTok)}` : ''].filter(Boolean);
+const authQ = authParts.length ? '?' + authParts.join('&') : '';
 
 const video = document.getElementById('video');
 const overlay = document.getElementById('overlay');
@@ -228,7 +235,7 @@ const trackNote = document.getElementById('trackNote');
 const subSel = document.getElementById('subSel');
 const subLabel = document.getElementById('subLabel');
 
-let ws = null, session = null, driftTimer = null, hls = null, frontierTimer = null;
+let ws = null, session = null, driftTimer = null, hls = null, frontierTimer = null, frontierPollTick = 0;
 // Stops every background loop (drift correction, frontier polling, CC
 // observation). Called when the connection is unrecoverably gone or the party
 // ended: without it the 2s frontier poll kept hitting /api/session forever and
@@ -281,7 +288,12 @@ function saveSubPref(){
 
 function fmt(s){ s=Math.max(0,Math.floor(s)); const h=Math.floor(s/3600), m=Math.floor((s%3600)/60), ss=s%60;
   return (h? h+':'+String(m).padStart(2,'0') : m)+':'+String(ss).padStart(2,'0'); }
-function showErr(m){ errEl.textContent = m; errEl.style.display='block'; }
+let errTimer = null;
+function showErr(m){
+  errEl.textContent = m; errEl.style.display='block';
+  if (errTimer) clearTimeout(errTimer);
+  errTimer = setTimeout(() => { errEl.style.display='none'; }, 15000);   // transient errors must not linger
+}
 
 // While we're programmatically driving the video, local events must not
 // echo back to the server (that caused a feedback loop / playback resets).
@@ -731,6 +743,7 @@ function applyState(s, force){
   if (mediaChanged) {
     const lbl2 = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
     titleEl.textContent = lbl2;
+    document.title = lbl2 + ' \u2014 Watch Party';
     ovTitle.textContent = '🎬 ' + lbl2;
     metaEl.textContent = (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
     if (s.poster) { posterEl.src = s.poster + authQ + '&mg=' + s.media_gen; posterEl.style.display='block'; }
@@ -851,13 +864,15 @@ function renderSession(s){
   // else reconnect with an unchanged party choice -> keep the local override
   const label = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
   titleEl.textContent = label;
+  document.title = label + ' — Watch Party';   // tab bar tells you what's playing
   ovTitle.textContent = '🎬 ' + label;
   metaEl.textContent = (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
   clientsEl.textContent = s.clients;
   if (s.poster) { posterEl.src = s.poster + authQ; posterEl.style.display='block'; }
   document.getElementById('modeHint').textContent = amHost
-    ? 'You are the HOST — your play/pause/seek controls everyone.'
-    : 'Viewer mode — playback follows the host. Your controls only affect your own player.';
+    ? 'You are the HOST \u2014 your play/pause/seek controls everyone.'
+    : 'Viewer mode \u2014 playback follows the host. Your controls only affect your own player.';
+  applyHostUI();
   setSource(s.id, s.stream, s.offset);
   applyState(s, true);
 }
@@ -874,6 +889,7 @@ function connect(){
     const m = JSON.parse(ev.data);
     if (m.type === 'hello') {
       wsAttempts = 0;
+      errEl.style.display='none';   // a recovered connection clears any earlier error banner
       amHost = !!m.host;
       myViewerId = m.viewer_id || null;
       // Server read our nickname from the join-time cookie: fill the field if
@@ -896,7 +912,8 @@ function connect(){
       // UI to viewer mode now instead of waiting for a denied round-trip.
       amHost = false;
       document.getElementById('modeHint').textContent =
-        'Viewer mode — hosting was transferred. Your controls only affect your own player now.';
+        'Viewer mode \u2014 hosting was transferred. Your controls only affect your own player now.';
+      applyHostUI();
       try { if (session) renderTrackUI(session); } catch(e){}
     } else if (m.type === 'denied') {
       // A control action was refused. 'viewer' after a /host transfer means
@@ -905,7 +922,8 @@ function connect(){
       if (m.why === 'viewer') {
         amHost = false;
         document.getElementById('modeHint').textContent =
-          'Viewer mode — playback follows the host. Your controls only affect your own player.';
+          'Viewer mode \u2014 playback follows the host. Your controls only affect your own player.';
+        applyHostUI();
         try { if (session) renderTrackUI(session); } catch(e){}
       }
     } else if (m.type === 'pong') {
@@ -958,7 +976,7 @@ function connect(){
 function startDriftLoop(){
   if (driftTimer) clearInterval(driftTimer);
   if (frontierTimer) clearInterval(frontierTimer);
-  driftTimer = null; frontierTimer = null;
+  driftTimer = null; frontierTimer = null; frontierPollTick = 0;
   driftTimer = setInterval(() => {
     // keep the clock-skew estimate fresh (cheap, every 5th tick)
     if (ws && ws.readyState===1 && (Date.now()/1000) % 10 < 2) send({t:'ping'});
@@ -1016,7 +1034,17 @@ function startDriftLoop(){
   // (and so a missed broadcast can't strand it in "catching up").
   if (frontierTimer) clearInterval(frontierTimer);
   frontierTimer = setInterval(() => {
-    if (!sid) return;
+    if (!sid || !session || document.hidden) return;   // hidden tabs: no polling
+    frontierPollTick++;
+    // While the ws is healthy and locked, broadcasts carry everything; one
+    // slow poll (~16s) is only a safety net for a missed broadcast. Lagging
+    // / rebuilding / waiting keeps the fast 2s cadence so a stranded client
+    // still learns the moment the frontier arrives. (Unconditional 2s polling
+    // was permanent load on the server for every idle viewer.)
+    const lagging = (session.trkHoldUntil && Date.now() < session.trkHoldUntil)
+      || session.state === 'waiting' || session.state === 'paused'
+      || (useHlsStream(session) && (session.encoded_end ?? 0) < expectedAbsolute(session) - 1);
+    if (!lagging && frontierPollTick % 8 !== 0) return;
     fetch(`/api/session/${sid}${authQ}`).then(r => r.ok ? r.json() : null).then(s => {
       if (!s) return;
       session.encoded_end = s.encoded_end;
@@ -1053,23 +1081,51 @@ joinBtn.onclick = () => {
   // viewers' play events are not broadcast (host-only control)
   video.play().catch(()=>{});
 };
-document.getElementById('fsBtn').onclick = () => {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else stage.requestFullscreen().catch(()=>{});
-};
-video.ondblclick = () => {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else stage.requestFullscreen().catch(()=>{});
-};
+// Fullscreen the whole main column so the controls bar and subtitle picker
+// stay usable inside fullscreen (targeting #stage used to cut them off).
+// iOS Safari has no element.requestFullscreen — fall back to the video's own
+// API so phone viewers get fullscreen too.
+const fsTarget = document.querySelector('.main-col');
+function toggleFullscreen(){
+  const cur = document.fullscreenElement || document.webkitFullscreenElement;
+  if (cur) {
+    if (document.exitFullscreen) document.exitFullscreen().catch(()=>{});
+    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    return;
+  }
+  if (fsTarget.requestFullscreen) { fsTarget.requestFullscreen().catch(()=>{}); return; }
+  if (fsTarget.webkitRequestFullscreen) { fsTarget.webkitRequestFullscreen(); return; }
+  if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+}
+document.getElementById('fsBtn').onclick = toggleFullscreen;
+video.ondblclick = toggleFullscreen;
+
+// Picture-in-picture: keep the show visible while you chat or tab around.
+const pipBtn = document.getElementById('pipBtn');
+if (document.pictureInPictureEnabled) {
+  pipBtn.style.display = 'inline-block';
+  pipBtn.onclick = () => {
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(()=>{});
+    else video.requestPictureInPicture().catch(() => showErr('Picture-in-picture failed in this browser.'));
+  };
+}
 document.getElementById('resyncBtn').onclick = () => {
-  if (session) send({t:'seek', offset: expectedAbsolute(session)});
+  if (!session) return;
+  if (amHost) { send({t:'seek', offset: expectedAbsolute(session)}); return; }
+  // Viewers cannot command the shared clock — snap OUR player to it instead
+  const targetVid = Math.max(0, expectedAbsolute(session) - base);
+  beginApply();
+  try { video.currentTime = targetVid; } catch(e){}
+  endApply();
+  video.play().catch(()=>{});
 };
 // Skip controls: HOST jumps the whole party; viewers skip locally only
 // (the next state broadcast snaps them back with the host)
 function skipBy(delta){
   if (!session) return;
   const from = session.state === 'playing' ? expectedAbsolute(session) : session.offset;
-  const target = Math.max(0, Math.min(from + delta, (session.duration || from + delta)));
+  const cap = session.duration > 0 ? session.duration : Infinity;
+  const target = Math.max(0, Math.min(from + delta, cap));
   beginApply();
   try { video.currentTime = Math.max(0, target - base); } catch(e){}
   endApply();
@@ -1077,6 +1133,16 @@ function skipBy(delta){
 }
 document.getElementById('rwBtn').onclick = () => skipBy(-10);
 document.getElementById('ffBtn').onclick = () => skipBy(30);
+// Viewers cannot command the shared clock: a viewer skip is snapped back by
+// the drift loop within one tick, so showing it enabled was a lie. Disabled
+// with an explanatory tooltip until hosting is claimed.
+function applyHostUI(){
+  for (const id of ['rwBtn', 'ffBtn']) {
+    const b = document.getElementById(id);
+    b.disabled = !amHost;
+    b.title = amHost ? 'Shift the whole party' : 'Follows the host \u2014 viewers cannot skip on their own';
+  }
+}
 
 // Local gestures drive the shared state (suppressed while applying remote state).
 // `session.gestureMuted` is a HARD mute used during a track rebuild: the reload
@@ -1222,6 +1288,7 @@ function renderRail(s){
         x.className = 'rail-x';
         x.textContent = '✕';
         x.title = 'Remove from queue';
+        x.setAttribute('aria-label', 'Remove from queue');
         x.onclick = () => send({t:'queue_remove', idx: i});
         row.appendChild(x);
       }
@@ -1263,6 +1330,9 @@ function timeStr(ts){
 }
 
 function appendChatMsg(msg, scroll=true){
+  // capture the reader's position BEFORE appending: scrolling up to re-read
+  // history must not get yanked back by the next message
+  const near = chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight < 60;
   const el = document.createElement('div');
   el.className = 'chat-msg';
   if (msg.from === 'system') {
@@ -1275,7 +1345,7 @@ function appendChatMsg(msg, scroll=true){
     while (chatMessages.children.length > 200) {
       chatMessages.removeChild(chatMessages.firstChild);
     }
-    if (scroll) chatMessages.scrollTop = chatMessages.scrollHeight;
+    if (scroll && near) chatMessages.scrollTop = chatMessages.scrollHeight;
     return;
   }
   const who = document.createElement('span');
@@ -1335,6 +1405,26 @@ chatForm.addEventListener('submit', (e) => {
 function handleChatMsg(m){
   appendChatMsg(m);
 }
+
+// ---- Plex-style keyboard shortcuts ---------------------------------------
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (joinBtn.style.display !== 'none') { joinBtn.click(); return; }   // join/start first
+    if (video.paused) video.play().catch(()=>{}); else video.pause();    // host echoes via play/pause listeners
+    return;
+  }
+  if (e.key === 'ArrowRight') { e.preventDefault(); if (amHost) skipBy(30); return; }   // viewers: skip never sticks (drift snaps it) — host-only like the buttons
+  if (e.key === 'ArrowLeft')  { e.preventDefault(); if (amHost) skipBy(-10); return; }
+  if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFullscreen(); return; }
+  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); video.muted = !video.muted; return; }
+});
+
+// Close the socket cleanly on unload so the server pops us from the roster
+// immediately instead of after a timeout (no ghost chip in Watching now).
+window.addEventListener('beforeunload', () => { try { if (ws) ws.close(1000); } catch(e){} });
 
 connect();
 </script>
