@@ -27,8 +27,23 @@ async def main():
     # --- legacy restore safety: sessions.json row without shelf survives ---
     print(f"\nMODEL: {P} pass / {F} fail")
     await shelf_ws_section()
+    library_section()
     print(f"TOTAL: {P} pass / {F} fail")
     return F
+
+# ---------------------------------------------------------------- library section
+def library_section():
+    full = requests.get(f"{BASE}/api/library", params={"t": TOK}).json()
+    movies = requests.get(f"{BASE}/api/library", params={"t": TOK, "cat": "movies"}).json()
+    shows = requests.get(f"{BASE}/api/library", params={"t": TOK, "cat": "shows"}).json()
+    chk("cat=movies slices", len(movies.get("movies", [])) > 100 and not movies.get("shows"))
+    chk("cat=shows slices", len(shows.get("shows", [])) > 100 and not shows.get("movies"))
+    chk("full unchanged", len(full.get("movies", [])) == len(movies.get("movies", []))
+        and len(full.get("shows", [])) == len(shows.get("shows", [])))
+    bad = requests.get(f"{BASE}/api/library", params={"t": "wrong", "cat": "movies"})
+    chk("cat does not bypass auth", bad.status_code == 403)
+    none = requests.get(f"{BASE}/api/library", params={"cat": "movies"})
+    chk("cat without token 403", none.status_code == 403)
 
 # ---------------------------------------------------------------- ws section
 async def _ws(sid, host_token=None):

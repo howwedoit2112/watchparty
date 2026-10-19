@@ -1232,11 +1232,16 @@ async def index(t: str | None = None):
     return FileResponse(str(BASE / "static" / "index.html"))
 
 @app.get("/api/library")
-async def api_library(t: str | None = None):
+async def api_library(t: str | None = None, cat: str | None = None):
     if not _auth_ok(t):
         raise HTTPException(403, "unauthorized")
     # never block the web loop on a NAS scan either
-    return JSONResponse(await get_library_async())
+    lib = await get_library_async()
+    if cat == "movies":
+        lib = {"movies": lib.get("movies", []), "shows": []}
+    elif cat == "shows":
+        lib = {"movies": [], "shows": lib.get("shows", [])}
+    return JSONResponse(lib)
 
 @app.get("/api/sessions")
 async def api_sessions(t: str | None = None):
