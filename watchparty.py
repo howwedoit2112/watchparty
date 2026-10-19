@@ -1992,6 +1992,32 @@ async def play(interaction: discord.Interaction, title: str, season: int | None 
         ephemeral=True,
     )
 
+@bot.tree.command(name="watch", description="Start a browse party: pick any movie or show live from the player page")
+@app_commands.describe(category="Which shelf the party can browse")
+async def watch(interaction: discord.Interaction, category: Literal["movies", "shows"]):
+    await interaction.response.defer(ephemeral=False)
+    for old in [x for x in SESSIONS.values() if x.channel_id == interaction.channel_id]:
+        await _end_session(old)
+    s = Session(None, shelf=category)          # no ffprobe on the idle path
+    SESSIONS[s.id] = s
+    s.channel_id = interaction.channel_id
+    s.host_user = interaction.user.id
+    save_sessions()
+    viewer_link = f"{BASE_URL}/?s={s.id}" + (f"&t={AUTH_TOKEN}" if AUTH_TOKEN else "")
+    host_link = viewer_link + f"&h={s.host_token}"
+    shelf_label = "🎬 every movie" if category == "movies" else "📺 every show"
+    embed = discord.Embed(
+        title="🍿 Browse party is open",
+        description=(f"The host picks {shelf_label} live from the player page (☰ Library).\n\n"
+                     f"🔗 [Open the watch party (viewer)]({viewer_link})"),
+        color=0x5865F2)
+    embed.set_footer(text=f"Session {s.id} · host: {interaction.user}")
+    await interaction.followup.send(embed=embed)
+    await interaction.followup.send(
+        f"🎬 You're the **host** of a **{category}** browse party.\n"
+        f"Open your host link, hit ☰ Library, search, press Play — everyone follows:\n{host_link}",
+        ephemeral=True)
+
 def _session_for(interaction: discord.Interaction) -> Session | None:
     for s in SESSIONS.values():
         if s.channel_id == interaction.channel_id:
