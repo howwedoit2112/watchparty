@@ -107,6 +107,16 @@
   .rail-actions { display:flex; flex-direction:column; gap:8px; padding:10px 14px; border-top:1px solid #232a3a; background:#111520; }
   .rail-btn { width:100%; text-align:center; }
   .chat-msg.sys { color:var(--dim); font-style:italic; font-size:12px; text-align:center; }
+  /* Document PiP window: video fills the floating window; cues render with the element */
+  .pip-body { display:block; background:#000; }
+  .pip-stage { position:relative; width:100vw; height:100vh; }
+  .pip-stage video { width:100%; height:100%; object-fit:contain; }
+  .pip-cues { position:absolute; left:0; right:0; bottom:9%; display:flex; flex-direction:column;
+              align-items:center; gap:3px; pointer-events:none; z-index:5; }
+  .pip-cues span { background:rgba(0,0,0,.75); color:#fff; padding:4px 12px; border-radius:6px;
+                   font-weight:600; font-size:clamp(14px, 2.4vw, 22px); line-height:1.35;
+                   white-space:pre-wrap; text-align:center; max-width:90%; text-shadow:0 1px 2px #000; }
+  #pipPlaceholder { display:block; padding:24px; color:var(--dim); font-size:13px; text-align:center; }
 </style>
 </head>
 <body>
@@ -1101,13 +1111,109 @@ document.getElementById('fsBtn').onclick = toggleFullscreen;
 video.ondblclick = toggleFullscreen;
 
 // Picture-in-picture: keep the show visible while you chat or tab around.
+// Chrome 116+: use DOCUMENT Picture-in-Picture and MOVE the <video> (its
+// <track> children ride along) into the PiP window. Native
+// requestPictureInPicture ships raw video only, so the subtitle cues stayed
+// rendered on the main page while the PiP window had none (user-reported).
+// Safari/iOS have no Document PiP — they fall back to native video PiP.
 const pipBtn = document.getElementById('pipBtn');
+let pipWin = null;
 if (document.pictureInPictureEnabled) {
   pipBtn.style.display = 'inline-block';
   pipBtn.onclick = () => {
-    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(()=>{});
-    else video.requestPictureInPicture().catch(() => showErr('Picture-in-picture failed in this browser.'));
+    if (pipWin) { try { pipWin.close(); } catch(e){} pipWin = null; return; }
+    if ('documentPictureInPicture' in window && documentPictureInPicture) openDocPiP().catch(() => nativePipFallback());
+    else nativePipFallback();
   };
+}
+function nativePipFallback(){
+  // Safari/older Chrome: raw video PiP (subtitle cues may not follow; no DOM option there)
+  video.requestPictureInPicture().catch(() => showErr('Picture-in-picture failed in this browser.'));
+}
+async function openDocPiP(){
+  pipWin = await documentPictureInPicture.requestWindow({ copyStyleSheets: true });
+  const doc = pipWin.document;
+  // Inject the PiP CSS directly into the PiP document rather than trusting
+  // copyStyleSheets (Chrome has been inconsistent about which constructed
+  // sheets arrive, and the main page's vars/selectors may not match there).
+  const pipStyle = doc.createElement('style');
+  pipStyle.textContent = [
+    "html,body{margin:0;padding:0;background:#000;height:100%;overflow:hidden}",
+    ".pip-stage{position:relative;width:100%;height:100%}",
+    // The video gets its own compositing area that EXCLUDES the cue strip
+    // (bottom 13%): Chrome paints moved-video surfaces above the pip page's
+    // normal paint layer, so overlays ON the video are unreliable — cues get
+    // a dedicated black strip the video surface can never cover.
+    ".pip-vidwrap{position:absolute;left:0;right:0;top:0;bottom:13%}",
+    ".pip-vidwrap video{width:100%;height:100%;object-fit:contain;display:block}",
+    ".pip-cues{position:absolute;left:0;right:0;bottom:0;height:13%;background:#000;",
+    "display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;",
+    "pointer-events:none;z-index:5;overflow:hidden;padding:0 12px;box-sizing:border-box}",
+    ".pip-cues span{background:rgba(0,0,0,.75);color:#fff;padding:3px 10px;border-radius:6px;",
+    "font-family:system-ui,sans-serif;font-weight:600;font-size:clamp(13px,2vw,20px);line-height:1.3;",
+    "white-space:pre-wrap;text-align:center;max-width:96%}"
+  ].join("\n");
+  doc.head.appendChild(pipStyle);
+  const holder = document.getElementById('stage');
+  const placeholder = document.createElement('span');   // remembers the video's slot in the main page
+  placeholder.id = 'pipPlaceholder';
+  holder.replaceChild(placeholder, video);              // detach...
+  const pipStage = doc.createElement('div');
+  pipStage.className = 'pip-stage';
+  const pipVidWrap = doc.createElement('div');          // video area excludes the cue strip
+  pipVidWrap.className = 'pip-vidwrap';
+  pipVidWrap.appendChild(video);                         // ...and MOVE it (track elements included)
+  pipStage.appendChild(pipVidWrap);
+  // Chrome does NOT paint native textTrack cues inside a Document PiP window
+  // (verified empirically: cues were active but the PiP video was bare), so
+  // render the active cues ourselves from the SAME textTracks the player uses.
+  const pipCues = doc.createElement('div');
+  pipCues.className = 'pip-cues';
+  pipStage.appendChild(pipCues);
+  let pipTrack = null;
+  const pipRender = () => {
+    const t = [...video.textTracks].find(x => x.mode === 'showing');
+    if (t !== pipTrack) {                             // (re)hook whichever track is showing
+      if (pipTrack) pipTrack.removeEventListener('cuechange', pipRender);
+      pipTrack = t || null;
+      if (pipTrack) pipTrack.addEventListener('cuechange', pipRender);
+    }
+    const cues = pipTrack && pipTrack.activeCues ? Array.from(pipTrack.activeCues) : [];
+    const text = cues.map(c => c.text).join('\n');
+    if (pipCues.dataset.text !== text) {
+      pipCues.dataset.text = text;
+      pipCues.replaceChildren();   // clear (spans are built with textContent — no HTML injection surface)
+      cues.forEach(c => { const s = doc.createElement('span'); s.textContent = c.text; pipCues.appendChild(s); });
+    }
+  };
+  pipRender();
+  const pipCueTimer = setInterval(pipRender, 500);    // safety net: catches selection changes
+  window.__pipDbg = () => {                           // self-diagnostic for the PiP cue layer
+    const cs = pipCues ? getComputedStyle(pipCues) : null;
+    const r = pipCues ? pipCues.getBoundingClientRect() : null;
+    return { spans: pipCues ? pipCues.children.length : -1,
+             text: pipCues ? pipCues.textContent : '',
+             display: cs ? cs.display : '', position: cs ? cs.position : '',
+             bottom: cs ? cs.bottom : '', z: cs ? cs.zIndex : '',
+             rect: r ? [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)] : null,
+             hit: (function(){ try { return r ? (function(){ const el = doc.elementFromPoint(r.left + r.width/2, r.top + r.height/2); return el ? (el.className || el.tagName) : 'none'; })() : 'norect'; } catch(e){ return 'err:' + e.message; } })(),
+             spanColor: pipCues.children[0] ? doc.defaultView.getComputedStyle(pipCues.children[0]).color : '',
+             spanBg: pipCues.children[0] ? doc.defaultView.getComputedStyle(pipCues.children[0]).backgroundColor : '',
+             bodyChildren: doc.body ? Array.from(doc.body.querySelectorAll('*')).map(e => e.className || e.tagName).join(',') : '' };
+  };
+  doc.body.className = 'pip-body';
+  doc.body.appendChild(pipStage);
+  pipBtn.textContent = '✕ Close PiP';
+  pipWin.addEventListener('pagehide', () => {           // window closed: player back home
+    clearInterval(pipCueTimer);
+    if (pipTrack) pipTrack.removeEventListener('cuechange', pipRender);
+    if (video.parentNode !== holder) {
+      if (placeholder.parentNode === holder) holder.replaceChild(video, placeholder);
+      else holder.insertBefore(video, holder.firstChild);
+    }
+    pipWin = null;
+    pipBtn.textContent = '🗔 PiP';
+  });
 }
 document.getElementById('resyncBtn').onclick = () => {
   if (!session) return;
