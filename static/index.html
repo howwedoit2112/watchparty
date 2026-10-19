@@ -116,6 +116,19 @@
   .pip-cues span { background:rgba(0,0,0,.75); color:#fff; padding:4px 12px; border-radius:6px;
                    font-weight:600; font-size:clamp(14px, 2.4vw, 22px); line-height:1.35;
                    white-space:pre-wrap; text-align:center; max-width:90%; text-shadow:0 1px 2px #000; }
+  #libBtn { margin-left:8px; }
+  #libDrawer { position:fixed; left:0; top:0; bottom:0; width:320px; max-width:86vw; z-index:40;
+               background:var(--card); border-right:1px solid var(--border); padding:12px;
+               overflow-y:auto; box-shadow:2px 0 14px rgba(0,0,0,.45); }
+  #libSearch { width:100%; padding:8px; margin-bottom:8px; background:var(--bg,#000);
+               color:inherit; border:1px solid var(--border); border-radius:6px; }
+  #libList .libRow { padding:8px 6px; border-bottom:1px solid var(--border); font-size:13px;
+                     cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #libList .libRow:hover { background:var(--accent); }
+  #libList .libRow.off { cursor:default; opacity:.55; }
+  #libList .libRow.off:hover { background:transparent; }
+  #libList button.libPlay { font-size:12px; padding:2px 8px; margin-left:6px; }
+  #libList .libHint { color:var(--dim); font-size:12px; padding:6px; }
   #pipPlaceholder { display:block; padding:24px; color:var(--dim); font-size:13px; text-align:center; }
 </style>
 </head>
@@ -141,6 +154,7 @@
       <p id="ovMsg">Connecting to the watch party…</p>
       <div id="spinner" class="spinner" style="display:none"></div>
       <button id="joinBtn" class="btn" style="display:none">▶ Play together</button>
+      <button id="libBtn" class="btn" style="display:none" aria-label="Open the media library">☰ Library</button>
     </div>
   </div>
 
@@ -183,6 +197,11 @@
       <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200" aria-label="Chat message">
       <button type="submit" class="btn ghost chat-send">Send</button>
     </form>
+  </div>
+
+  <div id="libDrawer" aria-label="Media library" style="display:none">
+    <input id="libSearch" type="search" placeholder="Search this shelf…" aria-label="Search library" maxlength="80">
+    <div id="libList" role="list"></div>
   </div>
 
   </div><!-- /main-col -->
@@ -696,6 +715,9 @@ function applyState(s, force){
   if (s.season !== undefined) session.season = s.season;
   if (s.episode !== undefined) session.episode = s.episode;
   if (s.duration !== undefined) session.duration = s.duration;
+  if (s.shelf !== undefined) session.shelf = s.shelf;   // rides every broadcast
+  libBtn.style.display = session && session.shelf ? 'inline-block' : 'none';
+  if (!session || !session.shelf) toggleLib(false);
   stateEl.className = 'pill ' + s.state;
   stateEl.textContent = s.state==='playing' ? '▶ playing' : s.state==='paused' ? '⏸ paused' : s.state==='ended' ? '🏁 ended' : '⏳ waiting';
   // rail first: it must render even in the ended / waiting / frontier-wait
@@ -776,11 +798,14 @@ function applyState(s, force){
     // mute; it is cleared when the drift loop's hold releases.
     session.gestureMuted = true;
   }
-  if ((useHls && (force || jumped || reencoded || trkChanged || mediaChanged || !srcKey))) {
+  // Idle browse session: the stream 404s until the drawer plays something —
+  // pointing <video> at it would raise the "Video failed to load" banner.
+  const idleBrowse = !!session.shelf && !session.title;
+  if (!idleBrowse && (useHls && (force || jumped || reencoded || trkChanged || mediaChanged || !srcKey))) {
     // resume at the LIVE position, not the stale play/seek anchor
     const resumeAt = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
     setSource(s.id, s.stream, resumeAt);
-  } else if (!srcKey || mediaChanged) {
+  } else if (!idleBrowse && (!srcKey || mediaChanged)) {
     const resumeAt = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
     setSource(s.id, s.stream, mediaChanged ? resumeAt : 0);
   }
@@ -789,7 +814,17 @@ function applyState(s, force){
   renderTrackUI(s);
 
   if (s.state === 'waiting') {
-    overlayFor('waiting', `Paused at ${fmt(s.offset)} — hit Play to resume for everyone.`);
+    if (idleBrowse) {
+      // A browse party has nothing loaded yet: the drawer is the start button.
+      // joinBtn stays hidden so a bare 'play' can never set 'playing' on a
+      // media-less session (its stream would just 404).
+      overlayFor('waiting', amHost
+        ? 'Pick a title from the ☰ Library drawer to start the party.'
+        : 'Waiting for the host to pick something from the ☰ Library drawer.');
+      joinBtn.style.display = 'none';
+    } else {
+      overlayFor('waiting', `Paused at ${fmt(s.offset)} — hit Play to resume for everyone.`);
+    }
     return;
   }
   const expectedAbs = s.state==='playing' ? s.offset + (clientToServerNow() - s.started_wall) : s.offset;
@@ -856,6 +891,11 @@ function applyState(s, force){
 function renderSession(s){
   const prevSubKey = session && session.tracks ? subChoiceKey(session.tracks.sub_choice) : null;
   session = s;
+  // Library drawer exists only on shelf-browse sessions: the shelf key rides
+  // every broadcast (library-shelf Task 5), so the hamburger shows iff this
+  // party browses — and a demote to a normal session closes any open drawer.
+  libBtn.style.display = session && session.shelf ? 'inline-block' : 'none';
+  if (!session || !session.shelf) toggleLib(false);
   if (s.track_gen !== undefined) session.track_gen = s.track_gen;
   if (s.encoded_end !== undefined) session.encoded_end = s.encoded_end;
   if (s.tracks !== undefined) session.tracks = s.tracks;
@@ -872,18 +912,25 @@ function renderSession(s){
     saveSubPref();
   }
   // else reconnect with an unchanged party choice -> keep the local override
-  const label = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
+  // Idle browse session (library-shelf Task 5): media is null until the drawer
+  // plays something — render a browse heading instead of "null", and never
+  // point the <video> at the 404-ing stream (that would raise the "Video
+  // failed to load" error banner on a perfectly healthy browse page).
+  const idleBrowse = !!s.shelf && !s.title;
+  const label = idleBrowse ? `Browsing the ${s.shelf === 'movies' ? 'movie' : 'TV'} library`
+    : (s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title);
   titleEl.textContent = label;
   document.title = label + ' — Watch Party';   // tab bar tells you what's playing
   ovTitle.textContent = '🎬 ' + label;
-  metaEl.textContent = (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
+  metaEl.textContent = idleBrowse ? 'Pick a title from the ☰ Library drawer to start.'
+    : (s.show ? `Season ${s.season} · Episode ${s.episode} · ` : '') + s.duration.toFixed(0) + 's · ' + s.delivery;
   clientsEl.textContent = s.clients;
   if (s.poster) { posterEl.src = s.poster + authQ; posterEl.style.display='block'; }
   document.getElementById('modeHint').textContent = amHost
     ? 'You are the HOST \u2014 your play/pause/seek controls everyone.'
     : 'Viewer mode \u2014 playback follows the host. Your controls only affect your own player.';
   applyHostUI();
-  setSource(s.id, s.stream, s.offset);
+  if (!idleBrowse) setSource(s.id, s.stream, s.offset);
   applyState(s, true);
 }
 
@@ -1248,7 +1295,81 @@ function applyHostUI(){
     b.disabled = !amHost;
     b.title = amHost ? 'Shift the whole party' : 'Follows the host \u2014 viewers cannot skip on their own';
   }
+  // A host/viewer flip re-gates the drawer's Play buttons: renderLibList
+  // rebuilds every row against the current amHost (no extra wiring needed).
+  renderLibList(libSearch ? libSearch.value : '');
 }
+
+// ---- Library drawer (browse sessions) ------------------------------------
+let libData = null, libOpen = false, libDrill = null;   // libDrill = drilled-into show title
+const libBtn = document.getElementById('libBtn'), libDrawer = document.getElementById('libDrawer');
+const libSearch = document.getElementById('libSearch'), libList = document.getElementById('libList');
+async function libEnsure(){
+  if (libData) return;
+  libList.replaceChildren();
+  const p = document.createElement('div'); p.className = 'libHint';
+  p.textContent = 'Loading library…'; libList.appendChild(p);
+  try {
+    const r = await fetch(`/api/library?cat=${encodeURIComponent(session.shelf)}${authQ ? (authQ.includes('?') ? '&' : '?') + authQ.slice(1) : authQ}`);
+    if (!r.ok) throw new Error('http ' + r.status);
+    libData = await r.json();
+    renderLibList('');
+  } catch (e) { p.textContent = 'Library still loading — retry'; p.onclick = () => { libData = null; libEnsure(); }; }
+}
+function libRow(text, onPlay, hint){
+  const d = document.createElement('div'); d.className = 'libRow' + (onPlay ? '' : ' off');
+  const s = document.createElement('span'); s.textContent = text; d.appendChild(s);
+  if (onPlay) { const b = document.createElement('button'); b.className = 'btn libPlay';
+                b.textContent = '▶'; b.onclick = (ev) => { ev.stopPropagation(); onPlay(); }; d.appendChild(b); }
+  else if (hint) { const h = document.createElement('span'); h.className = 'libHint'; h.textContent = ' · ' + hint; d.appendChild(h); }
+  return d;
+}
+function renderLibList(filter){
+  if (!libData || !session || !session.shelf) return;
+  const q = filter.trim().toLowerCase(), MAX = 300; libList.replaceChildren();
+  if (session.shelf === 'movies') {
+    let n = 0;
+    for (const m of libData.movies) {
+      if (q && !m.title.toLowerCase().includes(q)) continue;
+      if (n >= MAX) { const h = document.createElement('div'); h.className = 'libHint'; h.textContent = `${MAX}+ matches — keep typing to narrow`; libList.appendChild(h); break; }
+      n++;
+      libList.appendChild(libRow(m.title, amHost ? () => send({t:'shelf_play', kind:'movie', title:m.title}) : null, amHost ? null : 'ask the host'));
+    }
+    if (!n) { const h = document.createElement('div'); h.className = 'libHint'; h.textContent = 'nothing matches'; libList.appendChild(h); }
+    return;
+  }
+  if (!libDrill) {                       // shows: level 1 = titles
+    let n = 0;
+    for (const s of libData.shows) {
+      if (q && !s.title.toLowerCase().includes(q)) continue;
+      if (n++ >= MAX) break;
+      const t = s.title;
+      libList.appendChild(libRow(t, () => { libDrill = t; renderLibList(libSearch.value); }, null));
+    }
+    return;
+  }
+  const s = libData.shows.find(x => x.title === libDrill);   // level 2 = seasons -> episodes
+  if (!s) { libDrill = null; return renderLibList(''); }
+  const back = libRow('← all shows', () => { libDrill = null; renderLibList(libSearch.value); }, null);
+  back.className = 'libRow'; libList.appendChild(back);
+  const seasons = Object.entries(s.seasons || {}).sort((a,b) => Number(a[0]) - Number(b[0]));
+  for (const [sn, eps] of seasons) {
+    if (q && !('S' + sn).includes(q)) { } // seasons filter is title-level; episodes shown under drilled show
+    for (const ep of (eps || [])) {
+      const label = `${s.title} — S${String(sn).padStart(2,'0')}E${String(ep.episode ?? ep.num ?? sn).padStart(2,'0')} ${ep.title || ''}`.trim();
+      const play = amHost ? () => send({t:'shelf_play', kind:'show', title:s.title, season:Number(sn), episode:Number(ep.episode ?? ep.num)}) : null;
+      libList.appendChild(libRow(label, play, amHost ? null : 'ask the host'));
+    }
+  }
+}
+function toggleLib(open){
+  libOpen = open !== undefined ? open : !libOpen;
+  libDrawer.style.display = libOpen ? 'block' : 'none';
+  if (libOpen) { libEnsure(); libSearch.value = ''; renderLibList(''); libSearch.focus(); }
+}
+libBtn.onclick = () => toggleLib();
+let libSearchT = 0;
+libSearch.addEventListener('input', () => { clearTimeout(libSearchT); libSearchT = setTimeout(() => renderLibList(libSearch.value), 200); });
 
 // Local gestures drive the shared state (suppressed while applying remote state).
 // `session.gestureMuted` is a HARD mute used during a track rebuild: the reload
