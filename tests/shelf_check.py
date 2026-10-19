@@ -100,12 +100,47 @@ async def shelf_ws_section():
         # async-with closes would assert against that freeze, not shelf_play.
         g = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
         chk("idle browse -> playing", g["state"] == "playing" and g["duration"] > 0, g["state"])
-    # double-click while advancing: second is a silent no-op, party survives
+    # double-click while advancing: second is a complete no-op (ruling 2).
+    # Pinned hard per review: baseline GET is captured only after click 1 has
+    # verifiably landed, BOTH clicks are verifiably exercised, and the exact
+    # thing ruling 2 forbids is asserted — media_gen/season/episode and state
+    # must not move at all. A regression that re-advances while the party stays
+    # 'playing' (queue-head swap + media_gen bump + HLS wipe + restart) now
+    # FAILS this test instead of passing a state-only check.
     async with await _ws(sid, ht) as hs:
+        # The previous block's host-socket close froze the session
+        # playing->paused (pre-existing last-leave logic), so 'playing' here
+        # can only come from click 1 — waiting for the playing state frame
+        # proves click 1 was processed before the baseline is taken.
         await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
+        st = {}
+        end = time.time() + 20
+        while time.time() < end and not (st.get("state") == "playing"
+                                         and str(st.get("title") or "").startswith("Tenet")):
+            st = ((await _recv_type(hs, "state", max(0.5, end - time.time())))
+                  .get("session") or {})
+        g2a = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+        chk("double click 1 settles baseline",
+            g2a["state"] == "playing" and str(g2a["title"] or "").startswith("Tenet"),
+            f"{g2a['state']} {g2a['title']}")
+        # Click 2 is the no-op under test. Ping/pong on the SAME socket proves
+        # processing: a connection handles its messages in order, so a pong
+        # received after the second click means that handler ran to completion
+        # — the GET below cannot race against pre-click-2 state.
         await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "Tenet"}))
-        g2 = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
-        chk("double shelf_play no crash", g2["state"] in ("playing", "waiting"), g2["state"])
+        await hs.send(json.dumps({"t": "ping", "_t": "double_click_done"}))
+        pong = await _recv_type(hs, "pong", 10)
+        processed = pong.get("_t") == "double_click_done"
+        g2b = requests.get(f"{BASE}/api/session/{sid}", params={"t": TOK}).json()
+        chk("double shelf_play no crash",
+            processed
+            and g2b["state"] == "playing" == g2a["state"]
+            and g2b["media_gen"] == g2a["media_gen"]
+            and g2b["season"] == g2a["season"]
+            and g2b["episode"] == g2a["episode"],
+            (f"processed={processed} media_gen {g2a['media_gen']}->{g2b['media_gen']} "
+             f"state {g2a['state']}->{g2b['state']} "
+             f"S{g2a['season']}E{g2a['episode']}->S{g2b['season']}E{g2b['episode']}"))
     # unknown title -> denied why:"gone"
     async with await _ws(sid, ht) as hs:
         await hs.send(json.dumps({"t": "shelf_play", "kind": "movie", "title": "ZZZ not a movie ZZZ"}))
