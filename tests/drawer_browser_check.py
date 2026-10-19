@@ -1,4 +1,4 @@
-"""Browser driver for the library drawer (library-shelf Task 5).
+"""Browser driver for the library drawer + browse-idle card (library-shelf Tasks 5-6).
 
 Usage: python drawer_browser_check.py [auth_token] [base]
   token defaults to the sandbox token file; base defaults to 127.0.0.1:8091.
@@ -6,14 +6,24 @@ Usage: python drawer_browser_check.py [auth_token] [base]
 
 Launches two real Chrome instances (headless=new, CDP 9251 host / 9252 viewer;
 9222 belongs to Obscura) with fresh --user-data-dir scratch profiles, then:
-  A. movies browse session (host link &h=): hamburger visible, drawer opens,
-     >100 rows, search 'tenet' -> exactly 1 row containing 'Tenet', a
-     .libPlay button exists, clicking it -> server state 'playing' on Tenet.
-  B. same session with a VIEWER link (no &h=): drawer rows have NO .libPlay
-     and carry 'ask the host'.
-  C. shows browse session (host): search '3 body' -> drill into the show ->
-     S01E02 row appears (3 Body Problem's first episode is S01E02) -> click
-     Play -> server state 'playing', season 1, episode 2.
+  A. movies browse session (host link &h=): hamburger visible, the browse-idle
+     card (overlay 'The party is browsing', joinBtn hidden), drawer AUTO-OPENS
+     for the host and closes/reopens cleanly via the hamburger, >100 rows,
+     search 'tenet' -> exactly 1 row containing 'Tenet', a .libPlay exists.
+  B. same session while STILL idle, VIEWER link (no &h=): drawer does NOT
+     auto-open for the viewer; opening it manually shows rows with NO .libPlay
+     carrying 'ask the host'; the viewer closes it, ws.close() -> auto-reconnect
+     must keep the drawer closed for the viewer (no auto-open) while the list
+     repopulates (>100 rows) and the browse card re-renders.
+  C. host clicks Play on the filtered row -> server state 'playing' on Tenet.
+  D. shows browse session (host): drawer auto-opened, search '3 body' -> drill
+     into the show -> S01E02 row appears (3 Body Problem's first episode is
+     S01E02) -> click Play -> server state 'playing', season 1, episode 2.
+  E. reconnect re-derivation (host, fresh movies browse session): browse card +
+     auto-opened drawer + >100 rows; host closes the drawer, ws.close() ->
+     auto-reconnect brings the card AND the drawer back (host-only auto-open,
+     list repopulated), then the hamburger closes it again cleanly (no
+     double-toggle wedging).
 """
 import asyncio, json, os, shutil, subprocess, sys, urllib.parse, urllib.request
 
@@ -117,7 +127,16 @@ HAMBURGER = ("(() => { const b = document.getElementById('libBtn');"
 LIST_N = "document.getElementById('libList').children.length"
 ROWS_N = "document.querySelectorAll('#libList .libRow').length"
 PLAY_N = "document.querySelectorAll('#libList .libPlay').length"
-def open_drawer():  # click + wait until the drawer is visible and populated
+# Task 6 browse-card / auto-open probes (libOpen and ws are page-global lets)
+AUTOOPEN = ("(() => libOpen === true &&"
+            "document.getElementById('libDrawer').style.display === 'block')()")
+NO_AUTOOPEN = "(() => libOpen === false)()"
+OVERLAY_BROWSING = ("(() => { const m = document.getElementById('ovMsg');"
+                    "return !!m && m.textContent.includes('The party is browsing'); })()")
+JOIN_HIDDEN = "(() => document.getElementById('joinBtn').style.display === 'none')()"
+WS_UP = "(() => !!ws && ws.readyState === 1)()"
+BLIP = "(() => { try { ws.close(); } catch(e){} return true; })()"
+def click_lib():  # toggle the drawer via the hamburger; returns its display value
     return ("(() => { document.getElementById('libBtn').click();"
             "return document.getElementById('libDrawer').style.display; })()")
 def type_search(q):
@@ -155,7 +174,7 @@ async def main():
         await host.start()
         await viewer.start()
 
-        # ---------- A. movies browse session, HOST ----------
+        # ---------- A. movies browse session, HOST: browse card + auto-open ----------
         sess = mint("movies")
         sid, htok = sess["id"], sess["host_token"]
         print(f"[movies session] {sid}", flush=True)
@@ -165,68 +184,101 @@ async def main():
             "document.getElementById('title').textContent.includes('Browsing')"))
         check("A3 no video-error banner on idle browse", await host.wait_for(
             "document.getElementById('err').style.display === 'none' || !document.getElementById('err').textContent"))
-        opened = await host.ev(open_drawer())
-        check("A4 drawer opens on hamburger click", opened == "block", opened)
-        check("A5 >100 shelf rows loaded", await host.wait_for(f"{LIST_N} > 100", tries=30))
-        check("A6 host sees Play buttons", await host.wait_for(f"{PLAY_N} > 0"))
+        check("A4 browse card: overlay says 'The party is browsing'", await host.wait_for(OVERLAY_BROWSING))
+        check("A5 joinBtn hidden on idle browse", await host.wait_for(JOIN_HIDDEN))
+        check("A6 drawer auto-opened for host", await host.wait_for(AUTOOPEN))
+        closed = await host.ev(click_lib())
+        check("A7 hamburger closes the auto-opened drawer", closed == "none", closed)
+        reopened = await host.ev(click_lib())
+        check("A8 hamburger reopens it (no double-toggle wedging)", reopened == "block", reopened)
+        check("A9 >100 shelf rows loaded", await host.wait_for(f"{LIST_N} > 100", tries=30))
+        check("A10 host sees Play buttons", await host.wait_for(f"{PLAY_N} > 0"))
         await host.ev(type_search("tenet"))
         await asyncio.sleep(1.0)   # 200ms debounce + slack
         n = await host.ev(LIST_N)
         row = await host.ev(row_text("Tenet"))
-        check("A7 search 'tenet' filters to exactly 1 row", n == 1, f"children={n}")
-        check("A8 filtered row is Tenet", isinstance(row, str) and "Tenet" in row, row)
-        check("A9 Play exists on the filtered row", (await host.ev(PLAY_N)) == 1)
-        clicked = await host.ev(click_row_play("Tenet"))
-        check("A10 Play click dispatched", clicked == "clicked", clicked)
-        s = await wait_state(host, sid, lambda s: s["state"] == "playing" and "Tenet" in (s.get("title") or ""))
-        check("A11 server reaches 'playing' with Tenet", s is not None, s and {k: s.get(k) for k in ("state", "title", "media_gen", "shelf")})
-        pill = await host.ev("document.getElementById('state').textContent")
-        check("A12 page pill shows playing", isinstance(pill, str) and "playing" in pill, pill)
-        hdr = await host.ev("document.getElementById('title').textContent")
-        check("A13 header swaps to the played title", isinstance(hdr, str) and "Tenet" in hdr, hdr)
+        check("A11 search 'tenet' filters to exactly 1 row", n == 1, f"children={n}")
+        check("A12 filtered row is Tenet", isinstance(row, str) and "Tenet" in row, row)
+        check("A13 Play exists on the filtered row", (await host.ev(PLAY_N)) == 1)
 
-        # ---------- B. same session, VIEWER link ----------
+        # ---------- B. same session while STILL idle, VIEWER link ----------
         await viewer.open(f"http://{BASE}/?s={sid}&t={TOK}")
         check("B1 hamburger visible for viewer", await viewer.wait_for(HAMBURGER))
-        opened = await viewer.ev(open_drawer())
-        check("B2 viewer can open the drawer", opened == "block", opened)
-        ok_rows = await viewer.wait_for(f"{ROWS_N} > 100", tries=30)
-        check("B3 viewer sees the shelf rows", ok_rows)
+        check("B2 viewer drawer does NOT auto-open", (await viewer.ev(NO_AUTOOPEN)) is True)
+        opened = await viewer.ev(click_lib())
+        check("B3 viewer can open the drawer manually", opened == "block", opened)
+        check("B4 viewer sees the shelf rows", await viewer.wait_for(f"{ROWS_N} > 100", tries=30))
         plays = await viewer.ev(PLAY_N)
-        check("B4 viewer rows have NO Play buttons", plays == 0, f"libPlay={plays}")
+        check("B5 viewer rows have NO Play buttons", plays == 0, f"libPlay={plays}")
         hint = await viewer.ev("document.getElementById('libList').textContent.includes('ask the host')")
-        check("B5 viewer rows say 'ask the host'", hint is True)
+        check("B6 viewer rows say 'ask the host'", hint is True)
+        closed = await viewer.ev(click_lib())   # viewer closes the drawer
+        check("B7 viewer closes the drawer", closed == "none", closed)
+        await viewer.ev(BLIP)                   # ws.close() from the viewer
+        check("B8 viewer auto-reconnects after ws blip", await viewer.wait_for(WS_UP, tries=30))
+        check("B9 drawer stays CLOSED for viewer after reconnect", (await viewer.ev(NO_AUTOOPEN)) is True)
+        check("B10 viewer drawer list repopulated after blip (>100)", await viewer.wait_for(f"{LIST_N} > 100", tries=20))
+        check("B11 browse card re-renders for viewer after reconnect", await viewer.wait_for(OVERLAY_BROWSING, tries=20))
+        check("B12 joinBtn stays hidden for viewer after reconnect", (await viewer.ev(JOIN_HIDDEN)) is True)
 
-        # ---------- C. shows browse session, HOST drill-down ----------
+        # ---------- C. host presses Play on the filtered row ----------
+        clicked = await host.ev(click_row_play("Tenet"))
+        check("C1 Play click dispatched", clicked == "clicked", clicked)
+        s = await wait_state(host, sid, lambda s: s["state"] == "playing" and "Tenet" in (s.get("title") or ""))
+        check("C2 server reaches 'playing' with Tenet", s is not None, s and {k: s.get(k) for k in ("state", "title", "media_gen", "shelf")})
+        pill = await host.ev("document.getElementById('state').textContent")
+        check("C3 page pill shows playing", isinstance(pill, str) and "playing" in pill, pill)
+        hdr = await host.ev("document.getElementById('title').textContent")
+        check("C4 header swaps to the played title", isinstance(hdr, str) and "Tenet" in hdr, hdr)
+        err = await host.ev("document.getElementById('err').textContent")
+        check("C5 no error banner on host page", not err, err)
+
+        # ---------- D. shows browse session, HOST drill-down ----------
         sess2 = mint("shows")
         sid2, htok2 = sess2["id"], sess2["host_token"]
         print(f"[shows session] {sid2}", flush=True)
         await host.open(f"http://{BASE}/?s={sid2}&t={TOK}&h={htok2}")
-        check("C1 hamburger on shows session", await host.wait_for(HAMBURGER))
-        opened = await host.ev(open_drawer())
-        check("C2 drawer opens (shows)", opened == "block", opened)
-        check("C3 >100 show rows", await host.wait_for(f"{ROWS_N} > 100", tries=30))
+        check("D1 hamburger on shows session", await host.wait_for(HAMBURGER))
+        check("D2 drawer auto-opened for host (shows)", await host.wait_for(AUTOOPEN))
+        check("D3 >100 show rows", await host.wait_for(f"{ROWS_N} > 100", tries=30))
         await host.ev(type_search("3 body"))
         await asyncio.sleep(1.0)
         shown = await host.ev(row_text("3 Body Problem"))
-        check("C4 search finds the show", isinstance(shown, str) and "3 Body Problem" in shown, shown)
+        check("D4 search finds the show", isinstance(shown, str) and "3 Body Problem" in shown, shown)
         drilled = await host.ev(click_row_play("3 Body Problem"))   # level-1 ▶ drills into the show
-        check("C5 drill click dispatched", drilled == "clicked", drilled)
-        check("C6 episode rows with S01E02 appear", await host.wait_for(
+        check("D5 drill click dispatched", drilled == "clicked", drilled)
+        check("D6 episode rows with S01E02 appear", await host.wait_for(
             "(() => { const r = [...document.querySelectorAll('#libList .libRow')].find(r => r.textContent.includes('S01E02'));"
             "return !!r; })()", tries=20))
         ep_row = await host.ev(row_text("S01E02"))
-        check("C7 S01E02 row label is correct", isinstance(ep_row, str) and "3 Body Problem" in ep_row and "S01E02" in ep_row, ep_row)
+        check("D7 S01E02 row label is correct", isinstance(ep_row, str) and "3 Body Problem" in ep_row and "S01E02" in ep_row, ep_row)
         clicked = await host.ev(click_row_play("S01E02"))
-        check("C8 episode Play click dispatched", clicked == "clicked", clicked)
+        check("D8 episode Play click dispatched", clicked == "clicked", clicked)
         s2 = await wait_state(host, sid2, lambda s: s["state"] == "playing" and (s.get("show") or "").lower().startswith("3 body"))
-        check("C9 server plays 3 Body Problem S01E02",
+        check("D9 server plays 3 Body Problem S01E02",
               s2 is not None and s2.get("season") == 1 and s2.get("episode") == 2,
               s2 and {k: s2.get(k) for k in ("state", "show", "title", "season", "episode")})
 
-        # sanity: no app-level error text on the host page
+        # ---------- E. host reconnect re-derivation (browse card + drawer) ----------
+        sess3 = mint("movies")
+        sid3, htok3 = sess3["id"], sess3["host_token"]
+        print(f"[reconnect session] {sid3}", flush=True)
+        await host.open(f"http://{BASE}/?s={sid3}&t={TOK}&h={htok3}")
+        check("E1 browse card shows on fresh browse session", await host.wait_for(OVERLAY_BROWSING))
+        check("E2 joinBtn hidden (host browse)", await host.wait_for(JOIN_HIDDEN))
+        check("E3 drawer auto-opened (host browse)", await host.wait_for(AUTOOPEN))
+        check("E4 >100 rows before blip", await host.wait_for(f"{LIST_N} > 100", tries=30))
+        closed = await host.ev(click_lib())
+        check("E5 host closes the drawer before the blip", closed == "none", closed)
+        await host.ev(BLIP)
+        check("E6 host auto-reconnects after ws blip", await host.wait_for(WS_UP, tries=30))
+        check("E7 browse card re-derived after reconnect", await host.wait_for(OVERLAY_BROWSING, tries=20))
+        check("E8 drawer auto-reopened for host after reconnect", await host.wait_for(AUTOOPEN, tries=20))
+        check("E9 drawer list repopulated after blip (>100)", await host.wait_for(f"{LIST_N} > 100", tries=20))
+        closed = await host.ev(click_lib())
+        check("E10 hamburger closes the re-derived drawer cleanly", closed == "none", closed)
         err = await host.ev("document.getElementById('err').textContent")
-        check("C10 no error banner on host page", not err, err)
+        check("E11 no error banner after reconnect", not err, err)
     finally:
         await host.stop()
         await viewer.stop()

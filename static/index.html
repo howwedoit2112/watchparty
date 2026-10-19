@@ -611,7 +611,16 @@ function needsTranscodeReload(expectedAbs){
 }
 
 function overlayFor(state, msg){
-  if (state === 'waiting') {
+  if (state === 'browsing') {
+    // Idle browse card (library-shelf Task 6): a shelf session with no media
+    // yet. Nothing to resume, nothing to join — the drawer IS the start
+    // button, so joinBtn is forced off here (a bare 'play' could otherwise
+    // flip a media-less session to 'playing', and its stream would 404).
+    overlay.classList.remove('hidden');
+    spinner.style.display='none';
+    joinBtn.style.display='none';
+    ovMsg.textContent = msg || '🍿 The party is browsing';
+  } else if (state === 'waiting') {
     overlay.classList.remove('hidden');
     spinner.style.display='none';
     joinBtn.style.display='inline-block';
@@ -814,15 +823,26 @@ function applyState(s, force){
   renderTrackUI(s);
 
   if (s.state === 'waiting') {
+    // The browse check runs BEFORE the generic resume text: an idle shelf
+    // session must never be told to "hit Play to resume" — there is no media
+    // to resume yet (library-shelf Task 6).
     if (idleBrowse) {
-      // A browse party has nothing loaded yet: the drawer is the start button.
-      // joinBtn stays hidden so a bare 'play' can never set 'playing' on a
+      // Idle browse card (host and viewers see the same thing); joinBtn
+      // stays hidden so a bare 'play' can never set 'playing' on a
       // media-less session (its stream would just 404).
-      overlayFor('waiting', amHost
-        ? 'Pick a title from the ☰ Library drawer to start the party.'
-        : 'Waiting for the host to pick something from the ☰ Library drawer.');
+      overlayFor('browsing', '🍿 The party is browsing — open ☰ Library, search, press Play.');
       joinBtn.style.display = 'none';
+      // Host lands straight in the shelf; viewers keep their manual ☰.
+      // Reconnect-safe: this branch re-runs on every hello (renderSession
+      // -> applyState force), so after a ws blip the card AND the drawer
+      // re-derive from the broadcast session state — nothing client-side to
+      // restore. `!libOpen` prevents a double-toggle while the drawer is
+      // already open; closing it mid-browse stays closed until the next
+      // hello (an idle browse session emits no state broadcasts).
+      if (amHost && !libOpen) toggleLib(true);
     } else {
+      // Media picked from the shelf (or a plain session): normal playback
+      // UI — the resume button stays available.
       overlayFor('waiting', `Paused at ${fmt(s.offset)} — hit Play to resume for everyone.`);
     }
     return;
