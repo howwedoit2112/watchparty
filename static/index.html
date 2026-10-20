@@ -116,7 +116,7 @@
   .pip-cues span { background:rgba(0,0,0,.75); color:#fff; padding:4px 12px; border-radius:6px;
                    font-weight:600; font-size:clamp(14px, 2.4vw, 22px); line-height:1.35;
                    white-space:pre-wrap; text-align:center; max-width:90%; text-shadow:0 1px 2px #000; }
-  #libBtn { margin-left:8px; }
+  #libBtn { margin-left:8px; padding:8px 14px; font-size:14px; }
   #libDrawer { position:fixed; left:0; top:0; bottom:0; width:320px; max-width:86vw; z-index:40;
                background:var(--card); border-right:1px solid var(--border); padding:12px;
                overflow-y:auto; box-shadow:2px 0 14px rgba(0,0,0,.45); }
@@ -142,6 +142,7 @@
     </div>
     <span id="state" class="pill waiting">⏳ waiting</span>
     <span id="sync" class="sync">sync: —</span>
+    <button id="libBtn" class="btn ghost" style="display:none" aria-label="Open the media library">☰ Library</button>
   </header>
 
   <div class="cols">
@@ -154,7 +155,6 @@
       <p id="ovMsg">Connecting to the watch party…</p>
       <div id="spinner" class="spinner" style="display:none"></div>
       <button id="joinBtn" class="btn" style="display:none">▶ Play together</button>
-      <button id="libBtn" class="btn" style="display:none" aria-label="Open the media library">☰ Library</button>
     </div>
   </div>
 
