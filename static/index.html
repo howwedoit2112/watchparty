@@ -122,12 +122,14 @@
                overflow-y:auto; box-shadow:2px 0 14px rgba(0,0,0,.45); }
   #libSearch { width:100%; padding:8px; margin-bottom:8px; background:var(--bg,#000);
                color:inherit; border:1px solid var(--border); border-radius:6px; }
-  #libList .libRow { padding:8px 6px; border-bottom:1px solid var(--border); font-size:13px;
-                     cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #libList .libRow { display:flex; align-items:center; gap:6px; padding:8px 6px;
+                     border-bottom:1px solid var(--border); font-size:13px; cursor:pointer; }
+  #libList .libRow > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #libList .libRow > span:first-child { flex:1; min-width:0; }
   #libList .libRow:hover { background:var(--accent); }
   #libList .libRow.off { cursor:default; opacity:.55; }
   #libList .libRow.off:hover { background:transparent; }
-  #libList button.libPlay { font-size:12px; padding:2px 8px; margin-left:6px; }
+  #libList button.libPlay { flex:none; font-size:12px; padding:2px 8px; }
   #libList .libHint { color:var(--dim); font-size:12px; padding:6px; }
   #pipPlaceholder { display:block; padding:24px; color:var(--dim); font-size:13px; text-align:center; }
 </style>
