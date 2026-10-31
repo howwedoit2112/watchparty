@@ -101,7 +101,18 @@ never a requirement for watching.
 # health:                 curl -s http://127.0.0.1:8090/api/health
 # sessions:               curl -s "http://127.0.0.1:8090/api/sessions?t=<auth_token>"
 # subtitles as served:    curl -s "http://127.0.0.1:8090/api/subvtt/<sid>/0?t=<auth_token>"
+# recently played:        curl -s "http://127.0.0.1:8090/api/history?t=<auth_token>"
+# server log (tail):      curl -s "http://127.0.0.1:8090/api/logs?lines=200&t=<auth_token>"
 ```
+
+## Logging
+
+The server logs to **`logs/watchparty.log`** (rotating: 5 MB × 5 files) and to its
+console. Every session lifecycle event, websocket join/leave, host-only denial,
+shelf pick, binge advance, track change and exception goes there. `tail -f` it, or
+`GET /api/logs?lines=N` (auth-gated) from a phone — the point of the logger is that a
+party failing at 11 pm is diagnosable without a debugger. `uvicorn.access` is muted
+deliberately: one log line per HLS segment would be thousands per movie.
 
 Config (`config.json`, template in `config.example.json`):
 
@@ -134,6 +145,18 @@ Config (`config.json`, template in `config.example.json`):
 - `tests/subsync_e2e.py` — two real browsers (host + viewer) proving host-set
   subtitles reach everyone and viewer overrides stay local.
 
+## Recently played
+
+`history.json` (next to `sessions.json`) keeps the last 20 titles played on this box,
+newest first, one row per distinct title/episode — a re-watch bumps the row instead of
+duplicating it. It is written when media starts, when a binge advances, when the host
+pauses, and when a session ends (a party stopped 12 minutes in remembers those 12
+minutes); it is **not** written per tick. `GET /api/history?t=<auth_token>` returns
+labels + progress only — no file paths. In the app it shows as the 🕘 strip under the
+header (every session kind) and as "Recently played" inside the ☰ library drawer
+(browse parties); hosts get ▶ to start any row again for the party.
+
+
 ## Setup (one-time)
 
 1. Create a Discord bot app (https://discord.com/developers/applications):
@@ -148,8 +171,10 @@ Config (`config.json`, template in `config.example.json`):
 ## Friends outside your LAN
 
 The player link uses `base_url` in `config.json`.
-- **Port-forward + DDNS** (in use): `http://trihardgaming.tplinkdns.com:8090` —
-  friends click and watch, zero installs.
+- **Port-forward + DDNS** (in use): `http://trihardgaming.ddns.net:8090` —
+  friends click and watch, zero installs. (`https://party.trihardgaming.com` still
+  ingresses the same port through the Cloudflare Tunnel if you want HTTPS links back —
+  just set `base_url` to it.)
 - **LAN only**: `http://192.168.50.29:8090` for anyone on the home network.
 - Bandwidth leaves your line: ~3–8 Mbps for 1080p, ~15–35 Mbps for 4K.
 

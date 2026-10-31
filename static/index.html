@@ -7,7 +7,15 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='18' fill='%230b0d12'/%3E%3Cpath d='M35 28 L74 50 L35 72 Z' fill='%235865F2'/%3E%3C/svg%3E">
 <title>Watch Party</title>
 <style>
-  :root { --bg:#0b0d12; --panel:#141824; --accent:#5865F2; --ok:#3ba55d; --warn:#f0b232; --text:#e6e9f0; --dim:#8b93a7; }
+  /* --card and --border were USED by the library drawer but never DECLARED, so
+     `background:var(--card)` was an invalid declaration and the panel rendered
+     TRANSPARENT (and its borders fell back to currentColor). Both live here now. */
+  :root { --bg:#0b0d12; --panel:#141824; --card:#141824; --border:#232a3a; --accent:#5865F2; --ok:#3ba55d; --warn:#f0b232; --text:#e6e9f0; --dim:#8b93a7; }
+  .lastplay { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--dim);
+              background:var(--panel); border:1px solid var(--border); border-radius:8px;
+              padding:8px 12px; margin-bottom:12px; }
+  .lastplay .lp-txt { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .lastplay .lp-btn { padding:6px 12px !important; font-size:12px !important; flex:none; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; }
   .wrap { width:100%; max-width:1440px; padding:18px; }
@@ -117,11 +125,43 @@
                    font-weight:600; font-size:clamp(14px, 2.4vw, 22px); line-height:1.35;
                    white-space:pre-wrap; text-align:center; max-width:90%; text-shadow:0 1px 2px #000; }
   #libBtn { margin-left:8px; padding:8px 14px; font-size:14px; }
+  /* The drawer is a full-height left panel on desktop, but on a phone that panel
+     covered the ☰ button that opened it — with no close control anywhere, the
+     drawer could not be dismissed at all. It is now a BOTTOM SHEET on narrow
+     screens (header stays visible) with ✕ / Esc / backdrop-tap to close. */
+  #libBackdrop { position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:39; display:none; }
   #libDrawer { position:fixed; left:0; top:0; bottom:0; width:320px; max-width:86vw; z-index:40;
-               background:var(--card); border-right:1px solid var(--border); padding:12px;
-               overflow-y:auto; box-shadow:2px 0 14px rgba(0,0,0,.45); }
+               background:var(--card); border-right:1px solid var(--border); padding:0 12px 12px;
+               overflow-y:auto; overscroll-behavior:contain; box-shadow:2px 0 14px rgba(0,0,0,.45); }
+  .lib-head { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:8px;
+              flex-wrap:wrap; margin:0 -12px 10px; padding:10px 12px;
+              background:var(--card); border-bottom:1px solid var(--border); }
+  .lib-head .lib-title { flex:1; min-width:0; font-size:12px; font-weight:700; color:var(--dim);
+                         text-transform:uppercase; letter-spacing:.04em; }
+  .lib-x { flex:none; background:transparent; border:1px solid var(--border); color:var(--text);
+           border-radius:8px; font-size:15px; line-height:1; padding:7px 11px; cursor:pointer; }
+  .lib-x:hover { background:#1b2133; }
+  .lib-grip { display:none; flex:1 0 100%; width:44px; height:4px; border-radius:2px;
+              background:#39415a; margin:0 auto 4px; }
+  .lib-sec { font-size:11px; font-weight:700; color:var(--dim); text-transform:uppercase;
+             letter-spacing:.04em; padding:6px 2px 2px; }
+  #libHistory { margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+  #libList .libRow.hist { font-size:12px; color:var(--dim); }
+  #libList .libRow.hist:hover { background:transparent; }
+  .hist-meta { flex:none; color:var(--dim); font-size:11px; }
   #libSearch { width:100%; padding:8px; margin-bottom:8px; background:var(--bg,#000);
                color:inherit; border:1px solid var(--border); border-radius:6px; }
+  @media (max-width: 700px) {
+    #libDrawer { top:auto; left:0; right:0; bottom:0; width:100%; max-width:100%; max-height:70vh;
+                 border-right:none; border-top:1px solid var(--border); border-radius:14px 14px 0 0;
+                 padding:0 12px 14px; box-shadow:0 -10px 30px rgba(0,0,0,.6); }
+    .lib-head { border-radius:14px 14px 0 0; }
+    .lib-grip { display:block; }
+    .lib-btn-label { display:none; }        /* ☰ alone on a phone */
+    #libBtn { padding:8px 12px; }
+    .lib-x { padding:9px 13px; }
+    #libList .libRow { padding:11px 6px; font-size:14px; }   /* thumb-sized rows */
+  }
   #libList .libRow { display:flex; align-items:center; gap:6px; padding:8px 6px;
                      border-bottom:1px solid var(--border); font-size:13px; cursor:pointer; }
   #libList .libRow > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -144,8 +184,14 @@
     </div>
     <span id="state" class="pill waiting">⏳ waiting</span>
     <span id="sync" class="sync">sync: —</span>
-    <button id="libBtn" class="btn ghost" style="display:none" aria-label="Open the media library">☰ Library</button>
+    <button id="libBtn" class="btn ghost" style="display:none" aria-label="Open the media library"><span aria-hidden="true">☰</span><span class="lib-btn-label">&nbsp;Library</span></button>
   </header>
+
+  <div class="lastplay" id="lastPlayed" style="display:none">
+    <span aria-hidden="true">🕘</span>
+    <span class="lp-txt" id="lpText">Last played: —</span>
+    <button id="lpBtn" class="btn ghost lp-btn" style="display:none" title="Start this title again for the party">▶ Play again</button>
+  </div>
 
   <div class="cols">
   <div class="main-col">
@@ -201,7 +247,15 @@
     </form>
   </div>
 
-  <div id="libDrawer" aria-label="Media library" style="display:none">
+  <div id="libBackdrop" style="display:none"></div>
+  <div id="libDrawer" role="dialog" aria-modal="true" aria-label="Media library" style="display:none">
+    <div class="lib-head">
+      <div class="lib-grip" aria-hidden="true"></div>
+      <span class="lib-title">☰ Library</span>
+      <button id="libClose" class="lib-x" aria-label="Close the library">✕</button>
+    </div>
+    <div class="lib-sec">🕘 Recently played</div>
+    <div id="libHistory"></div>
     <input id="libSearch" type="search" placeholder="Search this shelf…" aria-label="Search library" maxlength="80">
     <div id="libList" role="list"></div>
   </div>
@@ -784,6 +838,7 @@ function applyState(s, force){
                        s.media_gen !== session.media_gen;
   if (s.media_gen !== undefined) session.media_gen = s.media_gen;
   if (mediaChanged) {
+    setTimeout(loadHistory, 1200);
     const lbl2 = s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title;
     titleEl.textContent = lbl2;
     document.title = lbl2 + ' \u2014 Watch Party';
@@ -1327,12 +1382,17 @@ function applyHostUI(){
   // A host/viewer flip re-gates the drawer's Play buttons: renderLibList
   // rebuilds every row against the current amHost (no extra wiring needed).
   renderLibList(libSearch ? libSearch.value : '');
+  renderHistory();           // same re-gate for the recently-played rows
 }
 
 // ---- Library drawer (browse sessions) ------------------------------------
 let libData = null, libOpen = false, libDrill = null;   // libDrill = drilled-into show title
 const libBtn = document.getElementById('libBtn'), libDrawer = document.getElementById('libDrawer');
 const libSearch = document.getElementById('libSearch'), libList = document.getElementById('libList');
+const libBackdrop = document.getElementById('libBackdrop'), libClose = document.getElementById('libClose');
+const libHistory = document.getElementById('libHistory'), lastPlayedEl = document.getElementById('lastPlayed');
+const lpText = document.getElementById('lpText'), lpBtn = document.getElementById('lpBtn');
+const isNarrow = () => window.matchMedia('(max-width: 700px)').matches;
 async function libEnsure(){
   if (libData) return;
   libList.replaceChildren();
@@ -1362,7 +1422,7 @@ function renderLibList(filter){
       if (q && !m.title.toLowerCase().includes(q)) continue;
       if (n >= MAX) { const h = document.createElement('div'); h.className = 'libHint'; h.textContent = `${MAX}+ matches — keep typing to narrow`; libList.appendChild(h); break; }
       n++;
-      libList.appendChild(libRow(m.title, amHost ? () => send({t:'shelf_play', kind:'movie', title:m.title}) : null, amHost ? null : 'ask the host'));
+      libList.appendChild(libRow(m.title, amHost ? () => shelfPick({t:'shelf_play', kind:'movie', title:m.title}) : null, amHost ? null : 'ask the host'));
     }
     if (!n) { const h = document.createElement('div'); h.className = 'libHint'; h.textContent = 'nothing matches'; libList.appendChild(h); }
     return;
@@ -1386,7 +1446,7 @@ function renderLibList(filter){
     if (q && !('S' + sn).includes(q)) { } // seasons filter is title-level; episodes shown under drilled show
     for (const ep of (eps || [])) {
       const label = `${s.title} — S${String(sn).padStart(2,'0')}E${String(ep.episode ?? ep.num ?? sn).padStart(2,'0')} ${ep.title || ''}`.trim();
-      const play = amHost ? () => send({t:'shelf_play', kind:'show', title:s.title, season:Number(sn), episode:Number(ep.episode ?? ep.num)}) : null;
+      const play = amHost ? () => shelfPick({t:'shelf_play', kind:'show', title:s.title, season:Number(sn), episode:Number(ep.episode ?? ep.num)}) : null;
       libList.appendChild(libRow(label, play, amHost ? null : 'ask the host'));
     }
   }
@@ -1394,11 +1454,103 @@ function renderLibList(filter){
 function toggleLib(open){
   libOpen = open !== undefined ? open : !libOpen;
   libDrawer.style.display = libOpen ? 'block' : 'none';
-  if (libOpen) { libEnsure(); libSearch.value = ''; renderLibList(''); libSearch.focus(); }
+  if (libBackdrop) libBackdrop.style.display = libOpen ? 'block' : 'none';
+  if (libOpen) {
+    libEnsure(); libSearch.value = ''; renderLibList(''); loadHistory();
+    // Focusing the search box on a phone throws the on-screen keyboard over half
+    // the sheet; only steal focus where there is a real keyboard.
+    if (!isNarrow()) libSearch.focus(); else libSearch.blur();
+  }
 }
 libBtn.onclick = () => toggleLib();
+if (libClose) libClose.onclick = () => toggleLib(false);
+if (libBackdrop) libBackdrop.onclick = () => toggleLib(false);
+
+// A pick is a "go watch" gesture: on the phone sheet, get out of the way.
+function shelfPick(msg){ send(msg); if (isNarrow()) toggleLib(false); }
 let libSearchT = 0;
 libSearch.addEventListener('input', () => { clearTimeout(libSearchT); libSearchT = setTimeout(() => renderLibList(libSearch.value), 200); });
+
+// ---- Recently played (server history.json) --------------------------------
+// Survives restarts and party ends: "what was the last thing we watched here".
+// Read-only for viewers; the host gets a ▶ on each row and in the header strip.
+let histItems = [], histLoaded = 0;
+
+function agoTs(ts){
+  if (!ts) return '';
+  const d = Math.max(0, Date.now()/1000 - ts);
+  if (d < 60) return 'just now';
+  if (d < 3600) return Math.floor(d/60) + 'm ago';
+  if (d < 86400) return Math.floor(d/3600) + 'h ago';
+  return Math.floor(d/86400) + 'd ago';
+}
+function histPos(e){
+  if (e.done) return '✓ finished';
+  const p = Number(e.progress || 0), d = Number(e.duration || 0);
+  if (!(p > 5)) return 'not started';
+  return d ? `${fmt(p)} of ${fmt(d)}` : `stopped at ${fmt(p)}`;
+}
+function histPlay(e){
+  if (e.kind === 'show' && e.season !== null && e.season !== undefined
+      && e.episode !== null && e.episode !== undefined)
+    return {t:'shelf_play', kind:'show', title:e.show, season:Number(e.season), episode:Number(e.episode)};
+  return {t:'shelf_play', kind:'movie', title:e.title};
+}
+async function loadHistory(){
+  try {
+    const r = await fetch(`/api/history?limit=20${authQ ? '&' + authQ.slice(1) : ''}`);
+    if (!r.ok) return;
+    const blob = await r.json();
+    histItems = Array.isArray(blob.items) ? blob.items : [];
+    histLoaded = Date.now();
+    renderHistory();
+  } catch (e) { /* history is a nicety — never break the player over it */ }
+}
+function renderHistory(){
+  if (libHistory){
+    libHistory.replaceChildren();
+    const top = histItems.slice(0, 8);
+    if (!top.length) {
+      const h = document.createElement('div'); h.className = 'libHint';
+      h.textContent = histLoaded ? 'nothing played on this box yet' : 'loading…';
+      libHistory.appendChild(h);
+    } else {
+      for (const e of top) {
+        const row = document.createElement('div');
+        row.className = 'libRow hist';
+        const name = document.createElement('span');
+        const full = e.label || e.title || '?';
+        name.textContent = full;
+        name.title = `${full} · ${histPos(e)} · ${agoTs(e.ts)}`;
+        row.appendChild(name);
+        const meta = document.createElement('span');
+        meta.className = 'hist-meta';
+        meta.textContent = agoTs(e.ts);
+        row.appendChild(meta);
+        if (amHost) {
+          const b = document.createElement('button');
+          b.className = 'btn libPlay'; b.textContent = '▶'; b.title = 'Play again for the party';
+          b.onclick = (ev) => { ev.stopPropagation(); shelfPick(histPlay(e)); };
+          row.appendChild(b);
+        }
+        libHistory.appendChild(row);
+      }
+    }
+  }
+  // Header strip: always visible, in every kind of session (not just browse ones)
+  const e = histItems[0];
+  if (lastPlayedEl) {
+    if (!e) { lastPlayedEl.style.display = 'none'; }
+    else {
+      lastPlayedEl.style.display = 'flex';
+      lpText.textContent = `Last played: ${e.label || e.title || '?'} · ${agoTs(e.ts)} · ${histPos(e)}`;
+      if (lpBtn) {
+        lpBtn.style.display = amHost ? 'inline-block' : 'none';
+        lpBtn.onclick = () => shelfPick(histPlay(e));
+      }
+    }
+  }
+}
 
 // Local gestures drive the shared state (suppressed while applying remote state).
 // `session.gestureMuted` is a HARD mute used during a track rebuild: the reload
@@ -1664,6 +1816,9 @@ function handleChatMsg(m){
 
 // ---- Plex-style keyboard shortcuts ---------------------------------------
 document.addEventListener('keydown', (e) => {
+  // Esc must work while focus is inside the drawer's search box, so this runs
+  // BEFORE the input/select/button early-return below.
+  if (e.key === 'Escape' && libOpen) { e.preventDefault(); toggleLib(false); return; }
   const tag = (e.target.tagName || '').toUpperCase();
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
   if (e.code === 'Space') {
@@ -1683,6 +1838,7 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('beforeunload', () => { try { if (ws) ws.close(1000); } catch(e){} });
 
 connect();
+loadHistory();          // warm the "last played" strip on every page load
 </script>
 </body>
 </html>
