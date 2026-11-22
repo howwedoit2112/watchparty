@@ -130,7 +130,7 @@
      drawer could not be dismissed at all. It is now a BOTTOM SHEET on narrow
      screens (header stays visible) with ✕ / Esc / backdrop-tap to close. */
   #libBackdrop { position:fixed; inset:0; background:rgba(0,0,0,.55); z-index:39; display:none; }
-  #libDrawer { position:fixed; left:0; top:0; bottom:0; width:320px; max-width:86vw; z-index:40;
+  #libDrawer { position:fixed; left:0; top:0; bottom:0; width:430px; max-width:92vw; z-index:40;
                background:var(--card); border-right:1px solid var(--border); padding:0 12px 12px;
                overflow-y:auto; overscroll-behavior:contain; box-shadow:2px 0 14px rgba(0,0,0,.45); }
   .lib-head { position:sticky; top:0; z-index:2; display:flex; align-items:center; gap:8px;
@@ -165,7 +165,13 @@
   #libList .libRow { display:flex; align-items:center; gap:6px; padding:8px 6px;
                      border-bottom:1px solid var(--border); font-size:13px; cursor:pointer; }
   #libList .libRow > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  #libList .libRow > span:first-child { flex:1; min-width:0; }
+  /* Titles wrap instead of truncating: the drawer is the library's only view,
+     and a cut-off title ("Harry Potter and the Chamber of Secre…") is useless
+     when several entries share a long prefix. Full name, up to 3 lines. */
+  #libList .libRow > span:first-child { flex:1; min-width:0; white-space:normal;
+                    overflow:hidden; text-overflow:clip; overflow-wrap:anywhere;
+                    line-height:1.3; display:-webkit-box; -webkit-line-clamp:3;
+                    -webkit-box-orient:vertical; }
   #libList .libRow:hover { background:var(--accent); }
   #libList .libRow.off { cursor:default; opacity:.55; }
   #libList .libRow.off:hover { background:transparent; }
@@ -1122,6 +1128,19 @@ function startDriftLoop(){
     // keep the clock-skew estimate fresh (cheap, every 5th tick)
     if (ws && ws.readyState===1 && (Date.now()/1000) % 10 < 2) send({t:'ping'});
     railTick();   // rail progress moves between broadcasts
+    // HOST RECONCILE — the "I can play it but they're black" failure mode.
+    // If the party says paused/waiting while THIS host's player is actually
+    // rolling, the play frame never landed (a stale tab, or the socket was not
+    // OPEN at the click). The room then sits on a frozen/black frame forever
+    // while the host watches happily. Re-assert the clock, throttled so a dead
+    // socket cannot turn this into a 2s spam loop.
+    if (session && amHost && session.state !== 'playing' && !video.paused &&
+        video.readyState >= 2 && (video.currentSrc || video.src) &&
+        !gesturesMuted() && !suppressed() &&
+        ws && ws.readyState === 1 && Date.now() > (session.reconcileNext || 0)) {
+      session.reconcileNext = Date.now() + 5000;
+      send({t:'play', offset: base + video.currentTime});
+    }
     if (!session || session.state !== 'playing') return;
     // NOTE: no `video.paused` early-return here. The catch-up path deliberately
     // pauses to avoid playing the wrong footage, so bailing out on paused would
@@ -1564,8 +1583,51 @@ video.addEventListener('play', () => { if (amHost && !suppressed() && !gesturesM
 video.addEventListener('pause', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'pause'}); });
 video.addEventListener('seeked', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'seek', offset: base + video.currentTime}); });
 
+// MEDIA AUTO-RETRY: a <video> element that fired `error` (server restarted
+// mid-stream, a dropped range request, a tunnel hiccup) stays dead forever on
+// its own — the app used to just show a banner and leave the tab black. Re-bind
+// the source a couple of times before giving up; retries are scoped to the
+// current media_gen so a genuinely unplayable file still surfaces instead of
+// looping.
+let mediaRetries = 0, mediaRetryGen = null, deadLinkShown = false;
+function retryMedia() {
+  mediaRetries++;
+  showErr(`Stream hiccup — reconnecting (${mediaRetries}/2)…`);
+  setTimeout(() => {
+    if (!session || !session.id || !session.stream) return;
+    srcKey = null;
+    setSource(session.id, session.stream,
+              session.state === 'playing' ? expectedAbsolute(session) : session.offset);
+  }, 1500 * mediaRetries);
+}
 video.addEventListener('error', () => {
-  showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+  const mg = session ? session.media_gen : undefined;
+  if (mediaRetryGen !== mg) { mediaRetryGen = mg; mediaRetries = 0; deadLinkShown = false; }
+  const idleBrowse = !!(session && session.shelf && !session.title);
+  if (!session || !session.id || !session.stream || idleBrowse || session.state === 'ended') {
+    showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+    return;
+  }
+  // A 404 on the stream means THIS SESSION NO LONGER EXISTS: every /watch or
+  // /play ends the previous party and mints a new sid, so a tab holding an old
+  // link can never recover — retrying just flashes "hiccup" forever. Say what
+  // actually happened instead (a viewer once sat on this for 20 minutes).
+  const probeUrl = session.stream + (session.stream.includes('?') ? '&' : '?') +
+                   't=' + encodeURIComponent(tok) + '&probe=1';
+  fetch(probeUrl, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'}).then(r => {
+    if (r.status === 404) {
+      if (!deadLinkShown) {
+        deadLinkShown = true;
+        showErr('This party link has expired — the host started a new party. Open the newest link in Discord.');
+      }
+      return;
+    }
+    if (mediaRetries < 2) retryMedia();
+    else showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+  }).catch(() => {   // probe itself failed (offline blip): treat as transient
+    if (mediaRetries < 2) retryMedia();
+    else showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+  });
 });
 
 // Chat

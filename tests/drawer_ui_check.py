@@ -128,6 +128,43 @@ async def main():
                       searchFocused: document.activeElement === document.getElementById('libSearch')};
             })()""")
 
+            # ---------- title legibility (user-reported: names truncated) ----------
+            out["titles"] = await cdp.js("""(() => {
+              const rows = [...document.querySelectorAll('#libList .libRow > span:first-child')];
+              let longest = null, clipped = [];
+              for (const el of rows) {
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                const cut = el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1;
+                const rec = {text: el.textContent, w: Math.round(r.width), h: Math.round(r.height),
+                             sw: el.scrollWidth, sh: el.scrollHeight, wrapped: cs.whiteSpace !== 'nowrap'};
+                if (!longest || (rec.text || '').length > (longest.text || '').length) longest = rec;
+                if (cut) clipped.push(rec.text);
+              }
+              const d = document.getElementById('libDrawer').getBoundingClientRect();
+              return {count: rows.length, drawerW: Math.round(d.width), longest,
+                      clippedCount: clipped.length, clippedSample: clipped.slice(0, 5)};
+            })()""")
+
+            # long-title WRAP proof: filter to the longest row and require >1 line, unclipped
+            await cdp.js("""(() => { const s=document.getElementById('libSearch');
+                                      s.value='Harry Potter and the';
+                                      s.dispatchEvent(new Event('input')); })()""")
+            await asyncio.sleep(0.6)
+            out["wrap"] = await cdp.js("""(() => {
+              const rows = [...document.querySelectorAll('#libList .libRow > span:first-child')]
+                             .map(el => ({t:el.textContent, h:Math.round(el.getBoundingClientRect().height),
+                                          sh:el.scrollHeight, lh:parseFloat(getComputedStyle(el).lineHeight)}))
+                             .sort((a,b) => b.t.length - a.t.length);
+              const m = rows[0] || null;
+              return {n:rows.length, longest:m,
+                      lines: m ? Math.round(m.h / m.lh) : 0,
+                      fullyVisible: m ? m.sh <= m.h + 1 : false};
+            })()""")
+            await cdp.js("""(() => { const s=document.getElementById('libSearch');
+                                      s.value=''; s.dispatchEvent(new Event('input')); })()""")
+            await asyncio.sleep(0.3)
+
             # close with ✕
             await cdp.js("document.getElementById('libClose').click()")
             await asyncio.sleep(0.4)

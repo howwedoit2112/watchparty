@@ -32,6 +32,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Literal
+from urllib.parse import unquote
 
 import discord
 from discord import app_commands
@@ -802,8 +803,19 @@ def _clean_nick(raw: str | None) -> str | None:
     return raw[:NICK_MAX] or None
 
 def _nick_from_ws(ws: WebSocket) -> str | None:
-    """Read the viewer's nickname from the ws handshake cookies."""
-    return _clean_nick(ws.cookies.get(NICK_COOKIE))
+    """Read the viewer's nickname from the ws handshake cookies.
+
+    The client writes the cookie with encodeURIComponent, so a space arrives
+    as '%20' — and Starlette hands cookie values back RAW (http.cookies
+    .SimpleCookie does not percent-decode). Decode here, once, at the
+    boundary: otherwise the literal escape leaks into hello, the viewers
+    roster and chat attribution ("John%20Doe"), and the client prefills the
+    "Chatting as" box from that hello frame and re-saves the broken value.
+    unquote (NOT unquote_plus): encodeURIComponent escapes a literal '+' as
+    %2B and never emits '+', so a plus must survive untouched. unquote is
+    also lenient — a malformed '100%' stays '100%' instead of raising.
+    """
+    return _clean_nick(unquote(ws.cookies.get(NICK_COOKIE) or ""))
 
 async def broadcast(s: Session):
     data = {"type": "state", "session": s.to_dict()}
@@ -1404,6 +1416,16 @@ async def api_library(t: str | None = None, cat: str | None = None):
     elif cat == "shows":
         lib = {"movies": [], "shows": lib.get("shows", [])}
     return JSONResponse(lib)
+
+@app.post("/api/refresh")
+async def api_refresh(request: Request, t: str | None = None):
+    # Force a library rescan, ignoring the soft TTL. Local-only: the systemd
+    # start hook and the nightly timer call this; the LAN cannot start scans.
+    client = (request.client.host if request.client else "") or ""
+    if client not in ("127.0.0.1", "::1", "localhost") and not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    _refresh_library_offloop()
+    return JSONResponse({"ok": True, "refreshing": True})
 
 @app.get("/api/sessions")
 async def api_sessions(t: str | None = None):
