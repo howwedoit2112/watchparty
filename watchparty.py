@@ -516,6 +516,12 @@ class Session:
             "show": self.show_title,
             "season": self.season,
             "episode": self.episode,
+            # Media presence, NOT the episode title: files named "Show - S01E05.mp4"
+            # (no trailing title segment) parse to title="" and the client used
+            # !title as its idle-browse gate — a shelf-played episode with no
+            # title in the filename rendered as "Browsing the TV library" with
+            # no <video> element at all. Tests must check this field.
+            "has_media": self.item is not None,
             "shelf": getattr(self, "shelf", None),
             "state": self.state,
             "offset": self.offset,

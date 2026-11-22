@@ -782,6 +782,7 @@ function applyState(s, force){
   // media identity (a binge advance swaps these; the rail + header read them
   // off the global session between broadcasts)
   if (s.title !== undefined) session.title = s.title;
+  if (s.has_media !== undefined) session.has_media = s.has_media;
   if (s.show !== undefined) session.show = s.show;
   if (s.season !== undefined) session.season = s.season;
   if (s.episode !== undefined) session.episode = s.episode;
@@ -872,7 +873,7 @@ function applyState(s, force){
   }
   // Idle browse session: the stream 404s until the drawer plays something —
   // pointing <video> at it would raise the "Video failed to load" banner.
-  const idleBrowse = !!session.shelf && !session.title;
+  const idleBrowse = !!session.shelf && !(session.has_media ?? session.title);
   if (!idleBrowse && (useHls && (force || jumped || reencoded || trkChanged || mediaChanged || !srcKey))) {
     // resume at the LIVE position, not the stale play/seek anchor
     const resumeAt = s.state === 'playing' ? expectedAbsolute(s) : s.offset;
@@ -1003,7 +1004,7 @@ function renderSession(s){
   // plays something — render a browse heading instead of "null", and never
   // point the <video> at the 404-ing stream (that would raise the "Video
   // failed to load" error banner on a perfectly healthy browse page).
-  const idleBrowse = !!s.shelf && !s.title;
+  const idleBrowse = !!s.shelf && !(s.has_media ?? s.title);
   const label = idleBrowse ? `Browsing the ${s.shelf === 'movies' ? 'movie' : 'TV'} library`
     : (s.show ? `${s.show} — S${String(s.season).padStart(2,'0')}E${String(s.episode).padStart(2,'0')} ${s.title}` : s.title);
   titleEl.textContent = label;
@@ -1603,7 +1604,7 @@ function retryMedia() {
 video.addEventListener('error', () => {
   const mg = session ? session.media_gen : undefined;
   if (mediaRetryGen !== mg) { mediaRetryGen = mg; mediaRetries = 0; deadLinkShown = false; }
-  const idleBrowse = !!(session && session.shelf && !session.title);
+  const idleBrowse = !!(session && session.shelf && !(session.has_media ?? session.title));
   if (!session || !session.id || !session.stream || idleBrowse || session.state === 'ended') {
     showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
     return;
