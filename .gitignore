@@ -7,9 +7,15 @@ library_cache.json
 hls/
 *.log
 ffprobe_err_*.log
+history.json
+
+# --- local backups / migration snapshots (never commit) ---
+*.bak
+*.bak-*
 
 # --- python ---
 .venv/
 venv/
 __pycache__/
 *.pyc
+tools/

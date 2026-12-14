@@ -46,6 +46,15 @@ BASE = Path(__file__).resolve().parent
 CONFIG = json.loads((BASE / "config.json").read_text(encoding="utf-8"))
 PORT = int(CONFIG.get("port", 8090))
 BIND = CONFIG.get("bind", "0.0.0.0")
+# PIN THE TRANSCODER. The ffmpeg that PATH happens to resolve has been the
+# source of a real, silent, hours-long defect: the scoop-installed 9.0.1 build
+# stops emitting the AUDIO stream after ~7,300s of continuous encoding (video
+# keeps going, the PMT's audio entry loses its parameters, nothing is logged).
+# The SAME command line on 9.0.2 (gyan/WinGet) and on BtbN n9.0.1 ran the full
+# 2h20m with perfect audio, so the binary is the variable, not the file, the
+# flags or the settings. Never rely on PATH for this; config may override.
+FFMPEG_BIN = CONFIG.get("ffmpeg") or "ffmpeg"
+FFPROBE_BIN = CONFIG.get("ffprobe") or "ffprobe"
 MOVIES_DIR = Path(CONFIG.get("movies_dir", "X:/Movies"))
 TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
 BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
@@ -328,7 +337,7 @@ def probe_media(path: str) -> dict:
             "duration": 0.0, "audio_tracks": [], "sub_tracks": []}
     try:
         out = subprocess.run(
-            ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+            [FFPROBE_BIN, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
             capture_output=True, timeout=30,
         )
         d = json.loads(out.stdout.decode("utf-8", "replace"))
@@ -448,6 +457,11 @@ class Session:
         self.hls_proc = None
         self.hls_base = 0.0                   # media time of the first segment
         self.hls_gen_at = 0.0
+        self.hls_prog: tuple[float, float] | None = None    # (frontier, ts) stall detection
+        self.hls_resume: tuple[float, float] | None = None  # (frontier, ts) resume guard
+        self.audio_checked: tuple[str, int] | None = None   # (segment, size) audio guard cursor
+        self.audio_guard_at: float = 0.0                    # last audio-guard restart
+        self.hls_run_from: float = 0.0                      # media time this writer started at
         # Host model: the /play invoker gets a private host link (&h=<token>).
         # Only host connections may broadcast play/pause/seek; viewers sync only.
         self.host_token = uuid.uuid4().hex[:12]
@@ -654,11 +668,12 @@ def load_sessions():
             s.burn_gen = -1                    # never trust a restored burn encode
             s.hls_proc = None                  # never restore a live process
             s.hls_logfh = None
-            # A session saved by an older build may have a mid-file origin
-            # (the origin used to follow the playhead). Segments on disk are
-            # purged at startup, so reset to 0 — a full encode, seekable anywhere.
-            saved_base = float(d.get("hls_base", 0.0))
-            s.hls_base = 0.0 if saved_base > 0.5 else saved_base
+            # A session can legitimately have a mid-file origin: an encode that
+            # starts part-way through a movie (used to resume past a bad stretch
+            # without re-encoding hours of video). The client maps media time as
+            # hls_base + playlist position, so the base MUST survive a restart or
+            # the restored session points the player at the wrong media.
+            s.hls_base = max(0.0, float(d.get("hls_base", 0.0) or 0.0))
             s.hls_gen_at = 0.0
             s.started_at = 0.0
             # anything that was "playing" at shutdown resumes as paused
@@ -1258,9 +1273,16 @@ def find_item(query: str, season: int | None, episode: int | None):
 # ---------------------------------------------------------------- HLS engine
 HLS_ROOT = BASE / "hls"
 HLS_SEG_SECONDS = 4.0
+# A live encoder that has not advanced the playlist for this long is hung
+# (SMB stall / wedged NVENC), not slow: a healthy one writes a 4s segment in
+# well under a second. Only then is it safe to kill and resume it.
+HLS_STALL_SECONDS = 180.0
 
-def _ffmpeg_src_args(s: Session, start: float) -> list:
-    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+def _ffmpeg_src_args(s: Session, start: float, keep_ts: bool = False) -> list:
+    args = [FFMPEG_BIN, "-hide_banner", "-loglevel", "warning", "-y"]
+    # warning, not error: ffmpeg reports muxer/interleave trouble at WARNING,
+    # and an `error`-only log is how a silent audio-stream loss went unseen for
+    # two evenings. The per-session log is ffmpeg_<sid>.log.
     if start > 0.5:
         args += ["-ss", f"{start:.3f}"]
     args += ["-i", str(Path(s.item["file"]))]
@@ -1297,6 +1319,14 @@ def _ffmpeg_src_args(s: Session, start: float) -> list:
         args += ["-c:a", "copy"]
     else:
         args += ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+    if keep_ts and start > 0.5:
+        # A RESUMED encode must line up with the segments already on disk: they
+        # carry absolute media PTS, and a resumed run restarts them at 0, which
+        # would put the new segments at the wrong place on the playlist
+        # timeline (measured: pts 0.0 vs playlist 144.1 — hls.js then jumps or
+        # stalls at the join). Shifting the output keeps the timeline monotonic.
+        # (-copyts was tried: with -ss it produced one segment and stopped.)
+        args += ["-output_ts_offset", f"{start:.3f}"]
     return args
 
 def _hls_session_dir(sid: str) -> Path:
@@ -1332,22 +1362,63 @@ def ensure_hls_runner(s: Session, start: float):
     proc = getattr(s, "hls_proc", None)
     proc_alive = proc is not None and proc.poll() is None
     if proc_alive and not track_switched:
-        return          # running: it will reach `start` on its own
-    if not track_switched and end > s.hls_base + 1 and start <= end + 2:
-        return          # finished (or covers the whole file): segments suffice
-    # Need a (re)build from the fixed origin: wipe stale segments first.
+        # A LIVE process is not proof of progress: an SMB stall or a wedged GPU
+        # session leaves ffmpeg running forever without writing a segment, and
+        # every client then sits on "buffering…" with a frozen frontier. Only a
+        # frontier that has not moved for a long time proves it is stuck.
+        prev = getattr(s, "hls_prog", None)
+        if prev is None or end > prev[0] + 0.5:
+            s.hls_prog = (end, time.time())
+            return          # running and still producing: it will reach `start`
+        if time.time() - prev[1] < HLS_STALL_SECONDS:
+            return
+        log.warning("hls encode sid=%s stalled at %.0fs for %.0fs — restarting "
+                    "from the frontier", s.id, end, time.time() - prev[1])
+        stop_hls_runner(s)
+        s.hls_prog = None
+        proc, proc_alive = None, False
+    resume_from = None
+    if track_switched:
+        pass                            # rebuild from the fixed origin
+    elif s.duration > 0 and end >= s.duration - 3:
+        return          # the encode covers the whole file: nothing to run
+    elif end > s.hls_base + 1:
+        # The writer died part-way through (SMB hiccup, CUDA/NVENC reset, a
+        # crash). Two live bugs came from mishandling this, do not regress:
+        #   * returning "segments suffice" when the party sat at the frontier
+        #     left every client on "buffering…" FOREVER — no path back;
+        #   * rebuilding from the origin wiped hours of segments and re-encoded
+        #     from 0, so a party 2h into a 4K movie waited ~20 minutes.
+        # Keep what is on disk and continue from the encoded frontier instead.
+        resume_from = max(s.hls_base, end)
+        last = getattr(s, "hls_resume", None)
+        now = time.time()
+        if last and abs(last[0] - resume_from) < 2 and now - last[1] < 120:
+            return      # a resume at this frontier just died: don't thrash
+        s.hls_resume = (resume_from, now)
+        log.info("hls encode sid=%s resuming at %.0fs (frontier %.0fs of %.0fs)",
+                 s.id, resume_from, end, s.duration)
     if proc is not None:
         stop_hls_runner(s)
-    for old in d.glob("seg*.ts"):
+    next_seg = 0
+    if resume_from is None:
+        # nothing usable on disk: wipe stale segments and rebuild from the origin
+        for old in d.glob("seg*.ts"):
+            try:
+                old.unlink()
+            except Exception:
+                pass
         try:
-            old.unlink()
+            (d / "index.m3u8").unlink()
         except Exception:
             pass
-    try:
-        (d / "index.m3u8").unlink()
-    except Exception:
-        pass
-    args = _ffmpeg_src_args(s, s.hls_base)
+    # NOTE: do NOT pass -start_number when appending. With -hls_flags
+    # append_list ffmpeg already continues the numbering from the playlist, and
+    # an explicit -start_number is applied ON TOP of that (measured: playlist
+    # ending at seg000032 kept appending at seg000066, so the playlist timeline
+    # and the media timeline drifted apart by the skipped segments).
+    args = _ffmpeg_src_args(s, s.hls_base if resume_from is None else resume_from,
+                            keep_ts=resume_from is not None)
     # PLAYLIST-TYPE EVENT tells hls.js segments are append-only: it must NOT
     # sync to the live edge (that caused start-at-frontier + constant buffering)
     args += ["-f", "hls",
@@ -1360,6 +1431,9 @@ def ensure_hls_runner(s: Session, start: float):
     s.hls_logfh = open(err_log, "wb")
     try:
         s.hls_proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=s.hls_logfh)
+        # where this process started encoding: the recycle guard measures a run
+        # from here, so a resumed writer gets a full window of its own
+        s.hls_run_from = s.hls_base if resume_from is None else resume_from
     except Exception:
         # ffmpeg missing / bad args: don't leak the log handle we just opened
         s.hls_logfh.close()
@@ -1400,6 +1474,95 @@ def hls_playable_end(s: Session) -> float:
         return s.hls_base + total
     except Exception:
         return s.hls_base
+
+
+# --------------------------------------------------- silent audio-death guard
+# ffmpeg 9.0.x occasionally stops emitting the AUDIO stream part-way through a
+# long transcode: the video stays perfect, the segment's PMT keeps the audio PID
+# but with sample_rate=0 / channels=0, and NOTHING is logged at error, warning
+# or info level (so `-loglevel error` in this app could never have seen it).
+# Measured on a 4K HEVC/EAC3 remux: audio stopped at 7,313s in one run and at
+# ~7,990s in another — wall-clock/load dependent, not a bad frame (the source
+# decodes clean, and `-c:v copy` keeps audio for the whole film). The only way
+# back is to restart the encoder from its frontier; the guard does that while
+# the playhead is still minutes behind it, so nobody hears the dead stretch.
+AUDIO_GUARD_SECONDS = 45.0
+AUDIO_GUARD_COOLDOWN = 180.0
+# The silent audio death has only ever appeared after ~7,300s of CONTINUOUS
+# encoding in one process (measured: 7,313s, 7,990s, 7,6xx s across runs; a
+# 5,598s run never hit it). Recycling the writer well before that costs ~2s of
+# encoder catch-up — invisible, because the encoder runs ~10x realtime and the
+# frontier is minutes ahead of the playhead — and it keeps the encoder inside
+# the window where it is known to behave. The audio guard below is the backstop.
+HLS_RECYCLE_SECONDS = 4000.0
+
+
+def _seg_has_audio(path: Path) -> bool:
+    """True when this segment carries at least one audio packet."""
+    try:
+        out = subprocess.run(
+            [FFPROBE_BIN, "-v", "error", "-select_streams", "a",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)],
+            capture_output=True, timeout=30)
+        return any(ln.strip() for ln in out.stdout.decode("utf-8", "replace").splitlines())
+    except Exception:
+        return True          # a failed probe must never kill a healthy encode
+
+
+async def _audio_guard_one(s: Session) -> None:
+    if not s.item or s.delivery == "direct":
+        return
+    proc = getattr(s, "hls_proc", None)
+    if proc is None or proc.poll() is not None:
+        return               # nothing running: the frontier logic owns the restart
+    # 1. proactive recycle: never let one writer run long enough to lose audio
+    ran = hls_playable_end(s) - float(getattr(s, "hls_run_from", 0.0) or 0.0)
+    if HLS_RECYCLE_SECONDS and ran > HLS_RECYCLE_SECONDS:
+        log.info("hls encode sid=%s has run %.0fs in one process — recycling the "
+                 "writer at the frontier (audio-death window starts ~7,300s)",
+                 s.id, ran)
+        stop_hls_runner(s)   # the next playlist request resumes from the frontier
+        s.audio_checked = None
+        return
+    # 2. backstop: catch a writer that lost its audio anyway
+    d = _hls_session_dir(s.id)
+    segs = sorted(d.glob("seg*.ts"))
+    if len(segs) < 4:
+        return
+    target = segs[-2]        # newest COMPLETE segment (the last one is being written)
+    try:
+        size = target.stat().st_size
+    except Exception:
+        return
+    seen = getattr(s, "audio_checked", None)
+    if seen == (target.name, size):
+        return               # already examined this exact segment
+    has = await asyncio.to_thread(_seg_has_audio, target)
+    s.audio_checked = (target.name, size)
+    if has:
+        return
+    if hls_playable_end(s) < s.hls_base + 30:
+        return               # too early in a fresh encode to judge
+    now = time.time()
+    if now - float(getattr(s, "audio_guard_at", 0.0) or 0.0) < AUDIO_GUARD_COOLDOWN:
+        return
+    s.audio_guard_at = now
+    log.warning("audio guard: sid=%s segment %s has NO audio packets — restarting "
+                "the encode from the frontier (%.0fs encoded)",
+                s.id, target.name, hls_playable_end(s) - s.hls_base)
+    stop_hls_runner(s)       # the next playlist request resumes from the frontier
+    s.audio_checked = None
+
+
+async def audio_guard():
+    """Periodic sweep for the silent audio death across live transcodes."""
+    while True:
+        await asyncio.sleep(AUDIO_GUARD_SECONDS)
+        for s in list(SESSIONS.values()):
+            try:
+                await _audio_guard_one(s)
+            except Exception:
+                log.exception("audio guard failed for sid=%s", s.id)
 
 # ---------------------------------------------------------------- fastapi app
 app = FastAPI(title="WatchParty", docs_url=None, redoc_url=None, openapi_url=None)
@@ -1575,7 +1738,7 @@ def _extract_embedded_subs(s: Session, stream_idx: int) -> str | None:
         _EMB_SUB_CACHE.clear()
     try:
         r = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(Path(s.item["file"])),
+            [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-i", str(Path(s.item["file"])),
              "-map", f"0:{stream_idx}", "-f", "srt", "-"],
             capture_output=True, timeout=120,
         )
@@ -2560,6 +2723,7 @@ def _parse_ts(ts: str) -> float | None:
 # ---------------------------------------------------------------- main
 async def main():
     import uvicorn
+    log.info("ffmpeg=%s ffprobe=%s", FFMPEG_BIN, FFPROBE_BIN)
     load_sessions()
     history_load()
     # Restored binges must keep auto-advancing after a restart.
@@ -2574,7 +2738,8 @@ async def main():
     cfg = uvicorn.Config(app, host=BIND, port=PORT, log_level="warning", log_config=None)
     server = uvicorn.Server(cfg)
     tasks = [asyncio.create_task(server.serve(), name="web"),
-             asyncio.create_task(sweeper(), name="sweeper")]
+             asyncio.create_task(sweeper(), name="sweeper"),
+             asyncio.create_task(audio_guard(), name="audio-guard")]
     if BOT_TOKEN:
         tasks.append(asyncio.create_task(bot.start(BOT_TOKEN), name="discord"))
     else:

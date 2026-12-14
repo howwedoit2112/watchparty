@@ -3,6 +3,14 @@
 # venv, health probe. NEVER kill bare python.exe (EXL3, ComfyUI, Hermes all live here).
 $dir = 'D:\AISHIT\hermesworkspace\projects\watchparty'
 
+# A Hermes/agent shell exports PYTHONPATH pointing at its own site-packages, which
+# shadows the project venv and aborts startup with
+# "ImportError: cannot import name 'ArgsKwargs' from 'pydantic_core._pydantic_core'".
+# Scrub it so a launch from any parent shell is clean.
+$env:PYTHONPATH = $null
+$env:VIRTUAL_ENV = $null
+$env:PYTHONHOME = $null
+
 $targets = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
     Where-Object { $_.CommandLine -match 'watchparty\.py' }
 foreach ($p in $targets) {
