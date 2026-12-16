@@ -52,9 +52,25 @@ BIND = CONFIG.get("bind", "0.0.0.0")
 # keeps going, the PMT's audio entry loses its parameters, nothing is logged).
 # The SAME command line on 9.0.2 (gyan/WinGet) and on BtbN n9.0.1 ran the full
 # 2h20m with perfect audio, so the binary is the variable, not the file, the
-# flags or the settings. Never rely on PATH for this; config may override.
-FFMPEG_BIN = CONFIG.get("ffmpeg") or "ffmpeg"
-FFPROBE_BIN = CONFIG.get("ffprobe") or "ffprobe"
+# flags or the settings. Never rely on PATH for this: pin both in config.json.
+def _pinned_tool(key: str) -> str:
+    """Return the configured binary path; never silently fall back to PATH.
+
+    The ffmpeg that PATH happened to resolve once shipped a build that silently
+    stopped emitting audio after ~7,300s of encoding. Requiring an explicit,
+    existing binary in config.json is the only way the pin actually protects
+    every deployment.
+    """
+    raw = str(CONFIG.get(key) or "").strip()
+    if not raw:
+        raise SystemExit(f"config.json: {key!r} is required - pin an absolute path to a known-good binary")
+    if not Path(raw).is_file():
+        raise SystemExit(f"config.json: {key} does not exist: {raw}")
+    return raw
+
+
+FFMPEG_BIN = _pinned_tool("ffmpeg")
+FFPROBE_BIN = _pinned_tool("ffprobe")
 MOVIES_DIR = Path(CONFIG.get("movies_dir", "X:/Movies"))
 TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
 BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
@@ -792,6 +808,19 @@ def history_payload(limit: int = HISTORY_MAX) -> list[dict]:
         "done": bool(e.get("done")), "label": _hlabel(e),
     } for e in HISTORY[:n]]
 
+def _is_local_request(request: Request) -> bool:
+    """True only for direct loopback requests, not proxied/tunneled traffic."""
+    client = (request.client.host if request.client else "") or ""
+    if client not in ("127.0.0.1", "::1"):
+        return False
+    # cloudflared / a local reverse proxy also connects from loopback: reject
+    # anything carrying forwarding headers so remote callers cannot pose as local.
+    for h in ("cf-connecting-ip", "x-forwarded-for", "forwarded"):
+        if request.headers.get(h):
+            return False
+    return True
+
+
 def _auth_ok(token: str | None) -> bool:
     if not AUTH_TOKEN:
         return True
@@ -1037,7 +1066,9 @@ async def _advance_session(s: Session) -> bool:
             await broadcast(s)
             return False
         p = await asyncio.to_thread(probe_media, item["file"])   # blocking ffprobe
-        history_progress(s, finished=True)      # the episode that just finished
+        # Only mark done when the playhead actually reached the end; a host
+        # Skip also comes through here and must keep position as in-progress.
+        history_progress(s, finished=bool(s.duration) and s.progress() >= s.duration - 1.0)
         stop_hls_runner(s)
         _wipe_hls_dir(s)
         s.item = item
@@ -1504,14 +1535,16 @@ def _seg_has_audio(path: Path) -> bool:
             [FFPROBE_BIN, "-v", "error", "-select_streams", "a",
              "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)],
             capture_output=True, timeout=30)
+        if out.returncode != 0:
+            return True      # a failed probe is indeterminate — never kill an encode over it
         return any(ln.strip() for ln in out.stdout.decode("utf-8", "replace").splitlines())
     except Exception:
         return True          # a failed probe must never kill a healthy encode
 
 
 async def _audio_guard_one(s: Session) -> None:
-    if not s.item or s.delivery == "direct":
-        return
+    if not s.item or s.delivery == "direct" or not s.audio_tracks:
+        return               # video-only files have no audio to lose
     proc = getattr(s, "hls_proc", None)
     if proc is None or proc.poll() is not None:
         return               # nothing running: the frontier logic owns the restart
@@ -1587,14 +1620,36 @@ async def api_library(t: str | None = None, cat: str | None = None):
     return JSONResponse(lib)
 
 @app.post("/api/refresh")
-async def api_refresh(request: Request, t: str | None = None):
+async def api_refresh(request: Request):
     # Force a library rescan, ignoring the soft TTL. Local-only: the systemd
-    # start hook and the nightly timer call this; the LAN cannot start scans.
-    client = (request.client.host if request.client else "") or ""
-    if client not in ("127.0.0.1", "::1", "localhost") and not _auth_ok(t):
-        raise HTTPException(403, "unauthorized")
+    # start hook and the nightly timer call this; LAN/tunnel callers cannot.
+    if not _is_local_request(request):
+        raise HTTPException(403, "local only")
     _refresh_library_offloop()
     return JSONResponse({"ok": True, "refreshing": True})
+
+
+def checkpoint_sessions() -> None:
+    """Snapshot live playback positions and persist them (graceful restart)."""
+    changed = False
+    for s in list(SESSIONS.values()):
+        if s.state == "playing":
+            s.offset = s.progress()
+            s.state = "paused"
+            history_progress(s)
+            changed = True
+    if changed:
+        save_sessions()
+
+
+@app.post("/api/checkpoint")
+async def api_checkpoint(request: Request):
+    # Local-only graceful-shutdown hook: a hard kill would restore the last
+    # persisted offset instead of where the room actually was.
+    if not _is_local_request(request):
+        raise HTTPException(403, "local only")
+    checkpoint_sessions()
+    return JSONResponse({"ok": True})
 
 @app.get("/api/sessions")
 async def api_sessions(t: str | None = None):
@@ -2309,6 +2364,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         if s.state == "playing" and not SESSION_WS.get(s.id):
             s.offset = s.progress()
             s.state = "paused"
+            history_progress(s)      # freeze point is the resume point
             save_sessions()
 
 # ---------------------------------------------------------------- discord bot
@@ -2436,6 +2492,7 @@ async def pause(interaction: discord.Interaction):
     if s.state == "playing":
         s.offset = s.progress()
     s.state = "paused"
+    history_progress(s)          # keep the saved resume point current
     await broadcast(s)
     await interaction.response.send_message(f"⏸️ Paused at {_fmt_ts(s.offset)}")
 

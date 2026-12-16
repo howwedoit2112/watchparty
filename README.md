@@ -87,8 +87,9 @@ Discord ──▶ discord.py bot in the same process:
 ### Requirements
 
 - Python 3.11+
-- `ffmpeg` and `ffprobe` on `PATH`, or pinned paths in `config.json` (recommended for
-  long encodes)
+- `ffmpeg` and `ffprobe` — **required**: pin absolute paths to known-good binaries in
+  `config.json` (the app refuses to start without them; some builds silently lose audio
+  on long encodes)
 - A media folder with `Movies/` and `TV Shows/` (local path, network share, or mount)
 - Optional: a Discord bot token (the web player works without Discord in dev mode)
 
@@ -112,16 +113,17 @@ python -m venv .venv
 cp config.example.json config.json
 ```
 
-Edit `config.json` — at minimum set `movies_dir`, `tv_dir`, `base_url` and a strong
-`auth_token` (`python -c "import secrets; print(secrets.token_urlsafe(24))"`). Set
-`bot_token` if you want the Discord bot.
+Edit `config.json` — at minimum set `movies_dir`, `tv_dir`, `base_url`, `ffmpeg`,
+`ffprobe` and a strong `auth_token`
+(`python -c "import secrets; print(secrets.token_urlsafe(24))"`). Set `bot_token` if
+you want the Discord bot.
 
 ### Run
 
 ```bash
-# Windows:  run.bat  (or Start-WatchParty.bat to launch minimized)
-# Any OS:
-.venv/bin/python watchparty.py
+# Windows: .venv\Scripts\python.exe watchparty.py
+#          (or run.bat / Start-WatchParty.bat to launch minimized)
+# macOS / Linux: .venv/bin/python watchparty.py
 ```
 
 Health check: `curl http://127.0.0.1:8090/api/health` → `{"ok": true, ...}`.
@@ -136,7 +138,8 @@ curl -X POST "http://127.0.0.1:8090/api/dev/session?title=Big%20Buck%20Bunny&t=<
 
 The JSON response includes `id` and `host_token`; open
 `http://127.0.0.1:8090/?s=<id>&t=<auth_token>&h=<host_token>` as the host (drop `&h=` for
-a viewer link). `shelf=movies` or `shelf=shows` instead of `title=` opens a browse party.
+a viewer link). For a browse party pass `title=x&shelf=movies` or `title=x&shelf=shows`
+(the endpoint still requires `title=`; it is ignored when `shelf` is set).
 
 ### Discord bot
 
@@ -170,8 +173,8 @@ over HTTPS. `POST /api/refresh` is local-only (loopback allowlist).
 | `tv_dir` | TV library root |
 | `auth_token` | secret required by every endpoint/WebSocket (`?t=`) |
 | `bot_token` | the bot's own Discord token; empty disables Discord (web-only) |
-| `ffmpeg` | optional path to a pinned `ffmpeg` binary |
-| `ffprobe` | optional path to a pinned `ffprobe` binary |
+| `ffmpeg` | **required** — absolute path to a pinned `ffmpeg` binary |
+| `ffprobe` | **required** — absolute path to a pinned `ffprobe` binary |
 
 ## Discord commands
 
@@ -203,6 +206,7 @@ restart.ps1          Windows restart helper
 tests/               protocol, sandbox, security and headless-Chrome UI checks
 scripts/sync_test.py protocol-level sync test
 docs/                screenshots
+THIRD_PARTY_NOTICES.md  hls.js Apache-2.0 notice + license text
 ```
 
 ## Tests
@@ -231,8 +235,11 @@ CDP (headless) and are Windows-oriented.
 
 ## Security notes
 
-- Every HTTP endpoint and WebSocket requires `auth_token`; host actions additionally
-  require the session's rotating `host_token`. Token comparisons are constant-time.
+- Most API endpoints and WebSocket connections require `auth_token`; `/api/health`
+  and the static player assets are public. Host actions additionally require the
+  session's rotating `host_token`. Token comparisons are constant-time.
+- `/api/refresh` and `/api/checkpoint` are local-only: direct loopback requests without
+  proxy/tunnel forwarding headers are accepted, everything else is rejected.
 - Viewer control messages are denied **and dropped** before any handler runs.
 - Interactive API docs (`/docs`, `/redoc`, `/openapi.json`) are disabled.
 - `WATCHPARTY_DEV=1` gates the dev session endpoint, which also requires `auth_token`.
@@ -241,4 +248,5 @@ CDP (headless) and are Windows-oriented.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Project code is MIT — see [LICENSE](LICENSE). The vendored `static/hls.min.js` is
+hls.js under Apache-2.0 — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

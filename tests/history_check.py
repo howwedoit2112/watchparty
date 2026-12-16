@@ -78,6 +78,8 @@ async def main():
         await asyncio.sleep(1.2)
         await ws.send(json.dumps({"t": "pause"}))
         await asyncio.sleep(1.0)
+        await ws.send(json.dumps({"t": "end"}))
+        await asyncio.sleep(0.4)
 
     hist = get("/api/history")["items"]
     out["history_after"] = len(hist)
@@ -89,8 +91,28 @@ async def main():
     chk("newest row is the pick", out["top_is_pick"], out["top"]["label"])
     chk("position written on pause", out["progress_written"], f"{out['top']['progress']}s")
     chk("no file paths in payload", out["no_paths_leaked"])
-    chk("rewatch bumps, never duplicates",
-        sum(1 for r in hist if r["label"] == out["top"]["label"]) == 1)
+    # Real rewatch: play the same episode again in a fresh session; the row
+    # must bump to the top without duplicating.
+    sess2 = post("/api/dev/session?title=x&shelf=movies")
+    async with websockets.connect(
+            f"{WSB}/ws/{sess2['id']}?t={TOK}&h={sess2['host_token']}") as ws:
+        await ws.recv()
+        await ws.send(json.dumps({"t": "shelf_play", "kind": "show",
+                                  "title": show["title"], "season": int(sn),
+                                  "episode": int(ep["episode"]), "binge": False}))
+        for _ in range(40):
+            try:
+                f = json.loads(await asyncio.wait_for(ws.recv(), timeout=6))
+            except asyncio.TimeoutError:
+                break
+            if f.get("type") == "state" and f["session"].get("title") == ep["title"]:
+                break
+        await ws.send(json.dumps({"t": "end"}))
+        await asyncio.sleep(0.4)
+    hist2 = get("/api/history")["items"]
+    same_row = [i for i, r in enumerate(hist2) if r["label"] == out["top"]["label"]]
+    chk("rewatch bumps, never duplicates", len(same_row) == 1 and same_row[0] == 0,
+        f"idx={same_row}")
     if SB:
         f = os.path.join(SB, "history.json")
         chk("history.json on disk", os.path.exists(f))

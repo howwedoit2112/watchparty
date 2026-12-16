@@ -15,7 +15,7 @@ import watchparty as wp  # noqa: E402
 
 _cfg = json.loads((REPO / "config.json").read_text(encoding="utf-8"))
 ASS = Path(os.environ.get("WP_TEST_ASS") or (
-    Path(_cfg.get("tv_dir", "TV")) /
+    Path(_cfg.get("tv_dir", "X:/TV Shows")) /
     "The Apothecary Diaries {tmdb-220542}" / "Season 01" /
     "The Apothecary Diaries - S01E04 - The Threat.eng.ass"))
 if not ASS.exists():

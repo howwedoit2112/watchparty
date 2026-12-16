@@ -13,10 +13,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+CFG = json.loads((REPO / "config.json").read_text(encoding="utf-8"))
+FFPROBE = CFG.get("ffprobe") or "ffprobe"
 SB = Path(tempfile.gettempdir()) / "wp_resume_sb"
 TOK = "sbtok_resume_check"
 PORT = 8097
@@ -67,6 +70,13 @@ def start_server():
                 return p
         except Exception:
             time.sleep(0.5)
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
     raise SystemExit("sandbox server did not come up; see server.out")
 
 
@@ -94,8 +104,16 @@ def main():
         assert sess["delivery"] != "direct", "expected a transcode path for this 4K HEVC file"
 
         hls = SB / "hls" / sid
-        # 1. start the encode and let it produce media
-        http(f"/api/hls/{sid}/index.m3u8?t={TOK}")
+        # 1. start the encode and let it produce media (503 = first segment
+        # not ready yet on a slow transcode; retry until the playlist serves)
+        for _ in range(120):
+            try:
+                http(f"/api/hls/{sid}/index.m3u8?t={TOK}")
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 503:
+                    raise
+                time.sleep(0.5)
         target = 120.0
         for _ in range(120):
             pl = (hls / "index.m3u8").read_text(errors="replace") if (hls / "index.m3u8").is_file() else ""
@@ -143,7 +161,7 @@ def main():
         #    absolute media PTS (the old ones do: seg0 starts at ~1.4s)
         def pts(f):
             return float(subprocess.run(
-                ["ffprobe", "-v", "error", "-show_entries", "format=start_time",
+                [FFPROBE, "-v", "error", "-show_entries", "format=start_time",
                  "-of", "csv=p=0", str(f)], capture_output=True, text=True).stdout.strip() or 0)
 
         # the first entry that is a NEW file on disk; the playlist tells us where

@@ -68,6 +68,7 @@ def main():
         d = SB / "hls" / sid
         import re
         # let it encode ~2 minutes of media, then verify the writer + its audio
+        total = 0.0
         for _ in range(150):
             time.sleep(2)
             pl = d / "index.m3u8"
@@ -77,6 +78,7 @@ def main():
                     break
         exe = subprocess.run(["powershell", "-NoProfile", "-Command",
                               "Get-CimInstance Win32_Process -Filter \"Name='ffmpeg.exe'\" | "
+                              "Where-Object { $_.CommandLine -match 'wp_pin_sb' } | "
                               "Select-Object -ExpandProperty ExecutablePath"],
                              capture_output=True, text=True).stdout
         print(f"running ffmpeg: {[x for x in exe.splitlines() if 'ffmpeg' in x]}")
@@ -85,7 +87,7 @@ def main():
         segs = sorted(d.glob("seg*.ts"), key=lambda p: int(p.stem[3:]))
         print(f"encoded {total:.0f}s in {len(segs)} segments")
         bad = []
-        for seg in segs[:: max(1, len(segs) // 8)]:
+        for seg in segs:
             r = subprocess.run([cfg["ffprobe"], "-v", "error", "-select_streams", "a",
                                 "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(seg)],
                                capture_output=True, text=True)
@@ -93,12 +95,13 @@ def main():
             if n == 0:
                 bad.append(seg.name)
             print(f"  {seg.name}: audio packets={n}")
-        assert not bad, f"segments without audio: {bad}"
+        assert total >= 120 and segs and not bad, (
+            f"insufficient audio output: duration={total:.0f}s, segments={len(segs)}, bad={bad}")
 
         ff_log = (SB / "hls" / f"ffmpeg_{sid}.log")
         content = ff_log.read_text(errors="replace") if ff_log.is_file() else ""
         print(f"ffmpeg log ({len(content)} bytes): {content[:300] or '(clean)'}")
-        print("\nPASS — pinned ffmpeg, audio present in every sampled segment")
+        print("\nPASS — pinned ffmpeg, audio present in every segment")
     finally:
         try:
             srv.terminate(); srv.wait(timeout=10)

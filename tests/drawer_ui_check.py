@@ -6,7 +6,7 @@ Usage: drawer_ui_check.py <auth_token> <host:port>
 Needs a WATCHPARTY_DEV=1 sandbox (mints a browse session for a host link). NEVER uses
 CDP port 9222 (Obscura owns it); the port is 9235 and every run gets a fresh profile.
 """
-import asyncio, json, os, shutil, subprocess, sys, tempfile, time, urllib.request
+import asyncio, json, os, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 import websockets
 
 TOK = sys.argv[1]
@@ -47,6 +47,16 @@ class CDP:
 
 
 async def main():
+    # A fresh sandbox has no history: history_touch() skips media-less browse
+    # sessions, so seed one real media session (then end it) before the shelf.
+    lib = api("/api/library")
+    seed = api("/api/dev/session?title=" + urllib.parse.quote(lib["movies"][0]["title"]), "POST")
+    async with websockets.connect(
+            f"ws://{sys.argv[2]}/ws/{seed['id']}?t={TOK}&h={seed['host_token']}") as ws:
+        await ws.recv()
+        await ws.send(json.dumps({"t": "end"}))
+        await asyncio.sleep(0.3)
+
     sess = api("/api/dev/session?title=x&shelf=movies", "POST")
     sid, htok = sess["id"], sess["host_token"]
     url = f"{BASE}/?s={sid}&t={TOK}&h={htok}"
@@ -256,6 +266,9 @@ async def main():
     if out["phone_open"]["coversButton"]: fails.append("phone: sheet covers the ☰ button")
     if out["phone_open"]["grip"] == "missing": fails.append("no sheet grip")
     if out["phone_replay_clickable"] is not True: fails.append("phone: replay button not clickable")
+    if out["wrap"]["n"] < 1: fails.append("wrap: no title rows matched the long-title filter")
+    if out["wrap"]["lines"] < 2: fails.append("wrap: longest title did not wrap to >1 line")
+    if not out["wrap"]["fullyVisible"]: fails.append("wrap: longest title is clipped")
     if out["errors"]: fails.append("page errors: %s" % out["errors"][:3])
     print("\nFAILURES:" if fails else "\n=== DRAWER UI: ALL CHECKS PASSED ===")
     for f in fails: print("  -", f)
