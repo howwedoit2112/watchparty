@@ -6,6 +6,6 @@
   "tv_dir": "X:/TV Shows",
   "bot_token": "",
   "auth_token": "",
-  "ffmpeg": "",
-  "ffprobe": ""
+  "ffmpeg": "C:/ffmpeg/bin/ffmpeg.exe",
+  "ffprobe": "C:/ffmpeg/bin/ffprobe.exe"
 }

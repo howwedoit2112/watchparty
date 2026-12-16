@@ -6,7 +6,7 @@ Needs a WATCHPARTY_DEV=1 sandbox (it mints a browse session through /api/dev/ses
 The optional 3rd arg is the sandbox's own directory, used only to assert that the
 history FILE lands on disk (same convention as queue_check.py's sessions.json arg).
 """
-import asyncio, json, os, sys, urllib.request
+import asyncio, json, os, sys, urllib.parse, urllib.request
 import websockets
 
 TOK = sys.argv[1]
@@ -78,6 +78,8 @@ async def main():
         await asyncio.sleep(1.2)
         await ws.send(json.dumps({"t": "pause"}))
         await asyncio.sleep(1.0)
+        await ws.send(json.dumps({"t": "end"}))
+        await asyncio.sleep(0.4)
 
     hist = get("/api/history")["items"]
     out["history_after"] = len(hist)
@@ -89,8 +91,41 @@ async def main():
     chk("newest row is the pick", out["top_is_pick"], out["top"]["label"])
     chk("position written on pause", out["progress_written"], f"{out['top']['progress']}s")
     chk("no file paths in payload", out["no_paths_leaked"])
-    chk("rewatch bumps, never duplicates",
-        sum(1 for r in hist if r["label"] == out["top"]["label"]) == 1)
+    # Play a DIFFERENT title first so the target row is no longer at the top;
+    # then rewatch the target and prove it bumps back to index 0 without dupes.
+    other_title = lib["movies"][0]["title"]
+    other = post("/api/dev/session?title=" + urllib.parse.quote(other_title))
+    async with websockets.connect(
+            f"{WSB}/ws/{other['id']}?t={TOK}&h={other['host_token']}") as ws:
+        await ws.recv()
+        await ws.send(json.dumps({"t": "end"}))
+        await asyncio.sleep(0.3)
+    pre = get("/api/history")["items"]
+    chk("different title moved to top", pre[0]["label"] != out["top"]["label"], pre[0]["label"])
+
+    sess2 = post("/api/dev/session?title=x&shelf=movies")
+    got2 = False
+    async with websockets.connect(
+            f"{WSB}/ws/{sess2['id']}?t={TOK}&h={sess2['host_token']}") as ws:
+        await ws.recv()
+        await ws.send(json.dumps({"t": "shelf_play", "kind": "show",
+                                  "title": show["title"], "season": int(sn),
+                                  "episode": int(ep["episode"]), "binge": False}))
+        for _ in range(40):
+            try:
+                f = json.loads(await asyncio.wait_for(ws.recv(), timeout=6))
+            except asyncio.TimeoutError:
+                break
+            if f.get("type") == "state" and f["session"].get("title") == ep["title"]:
+                got2 = True
+                break
+        await ws.send(json.dumps({"t": "end"}))
+        await asyncio.sleep(0.4)
+    chk("rewatch playback started", got2)
+    hist2 = get("/api/history")["items"]
+    same_row = [i for i, r in enumerate(hist2) if r["label"] == out["top"]["label"]]
+    chk("rewatch bumps, never duplicates", len(same_row) == 1 and same_row[0] == 0,
+        f"idx={same_row}")
     if SB:
         f = os.path.join(SB, "history.json")
         chk("history.json on disk", os.path.exists(f))
