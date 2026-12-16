@@ -35,7 +35,7 @@ Launches two real Chrome instances (headless=new, CDP 9251 host / 9252 viewer;
      re-gated to 0 .libPlay + 'ask the host', stale token denied per-message,
      new token controls the session.
 """
-import asyncio, json, os, shutil, subprocess, sys, urllib.parse, urllib.request
+import asyncio, json, os, shutil, subprocess, sys, tempfile, urllib.parse, urllib.request
 
 import websockets
 
@@ -43,13 +43,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sandbox_ctl as ctl  # PID-matched sandbox restart helpers (never /IM kills)
 
 TOK = sys.argv[1] if len(sys.argv) > 1 else open(
-    os.path.join(os.environ["LOCALAPPDATA"], "hermes", "cache", "scratch",
+    os.path.join(tempfile.gettempdir(),
                  "wp_shelf_sandbox", ".sandbox_token")).read().strip()
 BASE = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1:8091"
 if BASE.endswith(":8090"):
     raise SystemExit("refusing to drive the live server — use the sandbox (127.0.0.1:8091)")
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-SCRATCH = os.path.join(os.environ["LOCALAPPDATA"], "hermes", "cache", "scratch")
+SCRATCH = tempfile.gettempdir()
 
 RESULTS = []
 def check(name, ok, detail=None):

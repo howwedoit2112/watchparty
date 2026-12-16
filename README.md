@@ -1,214 +1,244 @@
 # WatchParty
 
-A self-hosted Discord watch-party bot + synchronized web player for your NAS media
-library. The bot **only mints the link** — everything else (play/pause, skip,
-audio, subtitles, chat) is baked into the web app so friends just click and watch.
-No installs, no slash commands needed to watch.
+**A self-hosted Discord watch-party bot + synchronized web player for your own media library.**
 
-Everyone opens ONE link in their browser. The server is the master clock — it
-holds the timeline and every player syncs to it, so everyone is on the same frame.
-No one is "the streamer."
+One FastAPI process serves the player straight from your NAS or media folder and runs a
+`discord.py` bot that posts a single link. Everyone opens that link in any browser —
+no installs, no accounts, no screen sharing — and the server keeps every player on the
+same frame.
 
-## Philosophy: app-first
+![WatchParty player showing a TV episode playing in sync, with the up-next binge queue and host controls](docs/screenshot.png)
 
-The Discord bot exists to post the link (`/play`). **All viewing features live in
-the web app** and must work for a friend who has never typed a slash command:
+> The Discord bot only mints the link. Everything else — play/pause, skip, seek, audio
+> tracks, subtitles, chat — lives in the web app, so friends never need to learn a slash
+> command to watch.
 
-- **Play / pause / skip / seek** — host controls the shared clock; everyone follows
-- **Audio track selection** — host-only (changing it re-encodes the shared stream)
-- **Subtitles** — the host's pick (dropdown in the player, no slash commands)
-  applies to **everyone**; each viewer can still override locally
-- **Binge queue** — a right-hand "Now playing / Up next" rail; the host can line
-  up a whole season with one click, and episodes play back-to-back (no new
-  request per episode — the session, link and chat stay put)
-- **Party chat** — below the player
-- **Re-sync** — one click when a device drifts
+## Features
 
-Discord commands are a *secondary* interface (useful for scripting/quick ops),
-never a requirement for watching.
+- **One link, everyone in sync** — the server holds the master clock and every browser
+  corrects its own drift against it. Nobody is "the streamer."
+- **Host model** — whoever started the party gets a private host link (`&h=<token>`).
+  Host gestures (play, pause, seek, skip) steer the shared clock; viewer control
+  messages are denied and dropped server-side. Hosting can be transferred with `/host`
+  and is re-evaluated on every message.
+- **Smart media delivery** — browser-native files (h264 + aac in mp4/mov/webm) are
+  range-streamed directly. HEVC / MKV / multi-audio files are remuxed or transcoded to
+  HLS on the fly (NVENC when available), with a fixed playlist origin so seeking back
+  and resumed encodes keep the timeline consistent.
+- **Binge queue** — `/play` on a TV episode queues the rest of the season, or the host
+  can click **Queue Season N** in the Up-next rail. Episodes swap in place: same
+  session, same link, same chat.
+- **Subtitles** — sidecar `.ass`, `.ssa`, `.srt`, `.vtt` and embedded text tracks are
+  converted to WebVTT and rendered client-side. Bitmap subtitles (PGS/DVD) are burned
+  into the video server-side. The host's pick applies to everyone; each viewer can
+  still override locally.
+- **Audio tracks** — host-only selection for multi-audio files (e.g. Japanese vs
+  English), re-encoding the shared stream when needed.
+- **Library drawer** — `/watch movies` or `/watch shows` opens a browse party: a
+  hamburger-toggled drawer with search, show → season → episode drill-down, and
+  host-only play. Viewers browse read-only.
+- **Play history** — the last 20 titles played, with progress, shown in a header strip
+  and inside the library drawer. "Play again" restarts a title for the party.
+- **Party chat + viewer roster** — cookie-backed nicknames, system messages for
+  episode changes, "Watching now" chips in the chat panel.
+- **Picture-in-Picture with subtitles** — Document PiP moves the video element (and its
+  cue overlay) into a floating window; native PiP is the Safari fallback.
+- **Persistence + logging** — sessions, queue, positions and history survive restarts
+  (`sessions.json`, `history.json`, written atomically). A rotating `logs/watchparty.log`
+  records session lifecycle, joins/leaves, denied host actions and exceptions.
 
-## Architecture
+![Library drawer open over a browse party, with Recently played and filtered search](docs/screenshot-library.png)
 
-- FastAPI on `:8090` serves media off the NAS (`X:` mount) — direct range
-  streaming for browser-native files (h264+aac in mp4/mov/webm), HLS for
-  everything else (HEVC/MKV dominate the anime library → NVENC transcode, or a
-  cheap remux when only the container is the problem).
-- `/ws/{sid}` WebSocket: server holds `state` / `offset` / `started_wall`;
-  clients compute `expected = offset + (now - started_wall)` and auto-correct
-  drift. Client wall-clock skew is measured via ws ping/pong and compensated.
-- **One HLS encode per session**, fixed origin (`hls_base` never moves).
-  Viewers wait for the server's `encoded_end` frontier before seeking — never
-  on `video.buffered` (hls.js buffers lazily; that wait deadlocks).
-- Segments are `.ts` files + an EVENT playlist (`-hls_playlist_type event`) so
-  hls.js treats them as append-only instead of live-syncing to the encode edge.
-- Sessions persist to `sessions.json` (resume positions survive restarts).
-- **Host model**: whoever ran `/play` gets a private link with `&h=<token>`;
-  the channel embed is a viewer link. Host gestures steer the party clock;
-  viewer gestures are local-only (server sends `{type:'denied'}` on ws moves).
-
-## Binge queue (season queue + auto-advance)
-
-- The rail on the right shows **Now playing** (episode, progress, state) and
-  **Up next** (the numbered queue). It is read-only for viewers; the host gets
-  the controls: **➕ Queue Season N**, **⏭ Skip to next**, **✕ Clear queue**,
-  plus a per-item ✕ to remove one entry.
-- `/play` on a TV episode queues the **rest of the season automatically**
-  (`binge:false` opts out). `POST /api/dev/session?...&binge=1` does the same
-  in dev. The in-app button (`queue_add`) fills either the remainder of the
-  current season or the NEXT season once this one is exhausted, so seasons can
-  be chained back to back.
-- When the current episode reaches its end the server swaps the next queued
-  item **in place**: same session id, same link, same chat, `media_gen` bumps
-  (the client's "media changed" signal — the HLS URL is identical across
-  episodes, so the counter is what makes the reload happen; the manifest URL
-  is also busted with `mg=`). A system chat line announces each episode change.
-- If nobody is connected the queue still advances (session parks on the new
-  episode as `paused`); if the session was `waiting` it stays `waiting`.
-  The audio/subtitle pick carries over when it still resolves on the next
-  episode, else falls back to defaults.
-- The queue + `media_gen` persist in `sessions.json`; a restart re-arms the
-  auto-advance watchdog, and a host `play` resumes the binge.
-- All queue mutations are **host-only** (`queue_add`/`queue_remove`/
-  `queue_clear`/`queue_next` are in the viewer-deny list).
-
-## Subtitles (host-set, viewer-overridable)
-
-- Sidecar files next to the media (`.ass` / `.ssa` / `.srt` / `.vtt`) and
-  embedded text tracks are all converted to WebVTT by `/api/subvtt/...` and
-  rendered as client-side `<track>` elements.
-- **The host's dropdown pick (or `/subs`) is broadcast as the party's
-  `sub_choice` and applies to EVERY client** — it drops any earlier local
-  pick. Viewers can still re-pick locally for themselves; the next host
-  change wins over them again. (Regression note: the host's dropdown used to
-  apply *only in his own browser* — nothing was sent to the server, so
-  "set it for everyone" silently did nothing.)
-- Bitmap subs (PGS/DVD) can't become text: they are **burned into the video**
-  server-side (host-only, session-wide). The picker shows them as
-  "(burned in — always on)".
-- ASS conversion notes (each of these was a real bug):
-  - modern ASS timestamps are `h:mm:ss.cc` (dot) — legacy SSA used a colon;
-    support both or every cue silently vanishes
-  - split the Dialogue line at the **first 9 commas only** — the text field may
-    contain commas
-  - strip `{...}` override tags and unescape `\N` / `\n` / `\h`
-  - skip `{\p1}` drawing-command lines (coordinate soup in VTT)
-
-## Quick reference
+## How it works
 
 ```
-# run (dev, no Discord):  WATCHPARTY_DEV=1 .venv/Scripts/python.exe watchparty.py
-# run (production):       run.bat  (or WatchParty-Start.bat on the desktop)
-# health:                 curl -s http://127.0.0.1:8090/api/health
-# sessions:               curl -s "http://127.0.0.1:8090/api/sessions?t=<auth_token>"
-# subtitles as served:    curl -s "http://127.0.0.1:8090/api/subvtt/<sid>/0?t=<auth_token>"
-# recently played:        curl -s "http://127.0.0.1:8090/api/history?t=<auth_token>"
-# server log (tail):      curl -s "http://127.0.0.1:8090/api/logs?lines=200&t=<auth_token>"
+Browser  ──HTTP──▶  FastAPI on :8090
+  │                   ├── /                      player page (static/index.html)
+  │                   ├── /api/library           scanned movie/TV catalogue (cached)
+  │                   ├── /api/stream/{sid}      direct range streaming (browser-safe)
+  │                   ├── /api/hls/{sid}/...     HLS playlist + segments (remux/transcode)
+  │                   ├── /api/subvtt/{sid}/...  sidecar + embedded subtitles as WebVTT
+  │                   ├── /api/history           recently played (no file paths)
+  │                   └── /ws/{sid}              WebSocket sync + chat + queue + tracks
+  │
+  └──WebSocket────▶  Sync loop: server holds state / offset / started_wall;
+                     clients compute expected = offset + (now - started_wall)
+                     and auto-correct drift (with ping/pong clock-skew compensation).
+
+Discord ──▶ discord.py bot in the same process:
+            /play /watch mint a session and post a channel viewer link
+            + an ephemeral host link.
 ```
 
-## Logging
+- **One HLS encode per session**, origin fixed at `0`. `encoded_end` (the summed
+  `#EXTINF` of the playlist) is the frontier the client waits on before seeking —
+  never `video.buffered`, which under-reports with lazy hls.js buffering.
+- **Resume-safe encoding** — if the encoder dies, the existing segments are kept and
+  ffmpeg resumes from the frontier with `append_list` + `output_ts_offset`, instead of
+  wiping hours of segments or dead-ending the room at the frontier.
+- **Pinned transcoder** — config can point at specific `ffmpeg` / `ffprobe` binaries.
+  Some builds silently lose the audio stream during multi-hour continuous encodes;
+  pinning a known-good build avoids that whole failure class.
+- **Event playlist** — segments are append-only `.ts` files with
+  `-hls_playlist_type event`, so hls.js does not live-sync to the encode edge.
 
-The server logs to **`logs/watchparty.log`** (rotating: 5 MB × 5 files) and to its
-console. Every session lifecycle event, websocket join/leave, host-only denial,
-shelf pick, binge advance, track change and exception goes there. `tail -f` it, or
-`GET /api/logs?lines=N` (auth-gated) from a phone — the point of the logger is that a
-party failing at 11 pm is diagnosable without a debugger. `uvicorn.access` is muted
-deliberately: one log line per HLS segment would be thousands per movie.
+## Quick start
 
-Config (`config.json`, template in `config.example.json`):
+### Requirements
+
+- Python 3.11+
+- `ffmpeg` and `ffprobe` on `PATH`, or pinned paths in `config.json` (recommended for
+  long encodes)
+- A media folder with `Movies/` and `TV Shows/` (local path, network share, or mount)
+- Optional: a Discord bot token (the web player works without Discord in dev mode)
+
+TV episodes are discovered as `Show - S01E02 - Episode Title.ext` inside `Season NN`
+folders. A `poster.*` image in a show or movie folder is used for artwork where
+available; sidecar subtitles must share the video's full stem
+(`Show - S01E02 - Title.eng.srt`).
+
+### Install
+
+```bash
+git clone https://github.com/howwedoit2112/watchparty.git
+cd watchparty
+
+python -m venv .venv
+# Windows
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+# macOS / Linux
+.venv/bin/pip install -r requirements.txt
+
+cp config.example.json config.json
+```
+
+Edit `config.json` — at minimum set `movies_dir`, `tv_dir`, `base_url` and a strong
+`auth_token` (`python -c "import secrets; print(secrets.token_urlsafe(24))"`). Set
+`bot_token` if you want the Discord bot.
+
+### Run
+
+```bash
+# Windows:  run.bat  (or Start-WatchParty.bat to launch minimized)
+# Any OS:
+.venv/bin/python watchparty.py
+```
+
+Health check: `curl http://127.0.0.1:8090/api/health` → `{"ok": true, ...}`.
+
+### Try it without Discord
+
+Start with `WATCHPARTY_DEV=1` (Windows: `set WATCHPARTY_DEV=1`), then mint a session:
+
+```bash
+curl -X POST "http://127.0.0.1:8090/api/dev/session?title=Big%20Buck%20Bunny&t=<auth_token>"
+```
+
+The JSON response includes `id` and `host_token`; open
+`http://127.0.0.1:8090/?s=<id>&t=<auth_token>&h=<host_token>` as the host (drop `&h=` for
+a viewer link). `shelf=movies` or `shelf=shows` instead of `title=` opens a browse party.
+
+### Discord bot
+
+1. Create an application at <https://discord.com/developers/applications> → **Bot** →
+   reset token. Invite it with the `bot` and `applications.commands` scopes. The
+   Message Content intent is **not** required (slash commands only).
+2. Put the token in `config.json` as `bot_token` (or `WATCHPARTY_BOT_TOKEN`). Use the
+   bot's own token — two processes sharing one token get disconnected by Discord.
+3. Restart. Slash commands register on startup (`logged in as ... — N commands synced`).
+
+### Put it on the internet
+
+Links use `base_url` from `config.json`. Friends outside your LAN need a public path:
+
+- **Reverse proxy / Cloudflare Tunnel** (recommended — gives you HTTPS), or
+- **Port-forward + DDNS**.
+
+The `auth_token` is embedded in every link as `?t=`; treat links as secrets and serve
+over HTTPS. `POST /api/refresh` is local-only (loopback allowlist).
+
+## Configuration
+
+`config.json` (see `config.example.json`):
 
 | key | meaning |
 |---|---|
-| `port` / `bind` | 8090 / 0.0.0.0 |
-| `base_url` | public address embedded in links (DDNS hostname or LAN IP) |
-| `movies_dir` / `tv_dir` | NAS library roots |
-| `bot_token` | the bot's OWN Discord token (never the Hermes bot's) |
-| `auth_token` | secret in every link; gates every endpoint via `?t=` |
+| `port` | HTTP port (default `8090`) |
+| `bind` | listen address (default `0.0.0.0`) |
+| `base_url` | public address embedded in links — include the port |
+| `movies_dir` | movie library root |
+| `tv_dir` | TV library root |
+| `auth_token` | secret required by every endpoint/WebSocket (`?t=`) |
+| `bot_token` | the bot's own Discord token; empty disables Discord (web-only) |
+| `ffmpeg` | optional path to a pinned `ffmpeg` binary |
+| `ffprobe` | optional path to a pinned `ffprobe` binary |
+
+## Discord commands
+
+Secondary interface for quick ops and scripting — viewing needs none of them.
+
+| command | what it does |
+|---|---|
+| `/play <title> [season] [episode] [binge]` | Start a movie/episode party; TV queues the rest of the season by default |
+| `/watch <movies\|shows>` | Start a browse party; host picks from the library drawer |
+| `/pause` / `/resume` | Pause / resume the party |
+| `/seek <timestamp>` | Jump the party (`1h20m`, `90m`, `5400`) |
+| `/status` | Show what is playing and who is watching |
+| `/end` | End the party |
+| `/host <user>` | Transfer hosting (rotates the host token) |
+| `/hostlink` | Privately get your host link |
+| `/audio` / `/tracks` / `/subs` | Audio track, track list, subtitles — host picks apply to everyone |
+| `/library` | Browse the scanned library |
+
+## Project layout
+
+```
+watchparty.py        FastAPI app + WebSocket sync + HLS pipeline + discord.py bot
+static/index.html    single-file player UI (no build step)
+static/hls.min.js    vendored hls.js
+config.example.json  config template
+run.bat              Windows launcher
+Start-WatchParty.bat Windows minimized launcher (double-start guard)
+restart.ps1          Windows restart helper
+tests/               protocol, sandbox, security and headless-Chrome UI checks
+scripts/sync_test.py protocol-level sync test
+docs/                screenshots
+```
 
 ## Tests
 
-- `tests/test_subvtt.py` — offline: converts a real `.ass` from the library and
-  asserts cue counts / comma preservation / tag stripping / shift math.
-  Needs no server.
-- `tests/player_smoke.py` — real-browser (headless Chrome over CDP) end-to-end:
-  loads the player, picks a subtitle track, asserts cues load in the browser,
-  that a broadcast re-apply does not clobber the pick, and that native-CC flips
-  are captured. Needs a running server + an existing session.
-- `scripts/sync_test.py` — protocol-level: resume-from-shared-position,
-  multi-client counts, pause offset capture, seek. No browser needed.
-- `tests/queue_check.py` — binge queue protocol: season queue order/idempotence,
-  viewer deny, host add/remove/clear/skip, in-place swap on skip, **auto-advance
-  at end-of-episode**, disk persistence. (Pass the sandbox's `sessions.json`
-  path as the 4th arg when running against a non-default base.)
-- `tests/rail_browser.py` — real browser: the up-next rail layout (right
-  column), now-playing card, queue rows + NEXT tag, host controls, skip →
-  header update, system chat line, progress bar.
-- `tests/subsync_e2e.py` — two real browsers (host + viewer) proving host-set
-  subtitles reach everyone and viewer overrides stay local.
+The suites in `tests/` were written against a live dev sandbox (usually `127.0.0.1:8091`
+with `WATCHPARTY_DEV=1`) and a real media library, so most need a populated
+`library_cache.json` and a matching `config.json`. Browser tests use local Chrome over
+CDP (headless) and are Windows-oriented.
 
-## Recently played
+- `tests/test_subvtt.py` — offline ASS/SRT/VTT → WebVTT conversion checks
+- `tests/sandbox_ctl.py` — PID-matched sandbox restart helpers
+- `tests/security_check.py` — viewer privilege escalation, malformed frames, flood limits
+- `tests/stability_check.py` — clock/freeze invariants, demotion, subtitle edge cases
+- `tests/shelf_check.py` — browse sessions and host-only `shelf_play`
+- `tests/queue_check.py` — season queue, viewer deny, auto-advance, persistence
+- `tests/history_check.py` — recently-played storage and payload privacy
+- `tests/viewers_check.py` — viewers roster broadcasts
+- `tests/nick_cookie_check.py` — cookie nickname decoding and chat attribution
+- `tests/player_smoke.py` — headless-Chrome subtitle playback smoke test
+- `tests/subsync_e2e.py` — two-browser host/viewer subtitle synchronization
+- `tests/rail_browser.py` — up-next rail and queue UX
+- `tests/drawer_browser_check.py` — library drawer host/viewer behavior
+- `tests/drawer_ui_check.py` — drawer visibility, close paths, phone sheet layout
+- `tests/resume_after_kill_check.py` — encoder kill and frontier resume
+- `tests/pinned_ffmpeg_check.py` — pinned ffmpeg binary and per-segment audio
 
-`history.json` (next to `sessions.json`) keeps the last 20 titles played on this box,
-newest first, one row per distinct title/episode — a re-watch bumps the row instead of
-duplicating it. It is written when media starts, when a binge advances, when the host
-pauses, and when a session ends (a party stopped 12 minutes in remembers those 12
-minutes); it is **not** written per tick. `GET /api/history?t=<auth_token>` returns
-labels + progress only — no file paths. In the app it shows as the 🕘 strip under the
-header (every session kind) and as "Recently played" inside the ☰ library drawer
-(browse parties); hosts get ▶ to start any row again for the party.
+## Security notes
 
+- Every HTTP endpoint and WebSocket requires `auth_token`; host actions additionally
+  require the session's rotating `host_token`. Token comparisons are constant-time.
+- Viewer control messages are denied **and dropped** before any handler runs.
+- Interactive API docs (`/docs`, `/redoc`, `/openapi.json`) are disabled.
+- `WATCHPARTY_DEV=1` gates the dev session endpoint, which also requires `auth_token`.
+- `config.json`, `sessions.json`, `library_cache.json`, `history.json`, `hls/`, logs
+  and `.venv/` are git-ignored — never commit them.
 
-## Setup (one-time)
+## License
 
-1. Create a Discord bot app (https://discord.com/developers/applications):
-   New Application → Bot → Reset Token. Invite with
-   `scope=bot applications.commands`.
-   - Message Content Intent is NOT needed (slash commands only).
-2. `cp config.example.json config.json` and fill in `bot_token` + `auth_token`
-   (generate: `python -c "import secrets; print(secrets.token_urlsafe(24))"`).
-3. `py -3.13 -m venv .venv && .venv/Scripts/python.exe -m pip install -r requirements.txt`
-4. `run.bat`
-
-## Friends outside your LAN
-
-The player link uses `base_url` in `config.json`.
-- **Port-forward + DDNS** (in use): `http://trihardgaming.ddns.net:8090` —
-  friends click and watch, zero installs. (`https://party.trihardgaming.com` still
-  ingresses the same port through the Cloudflare Tunnel if you want HTTPS links back —
-  just set `base_url` to it.)
-- **LAN only**: `http://192.168.50.29:8090` for anyone on the home network.
-- Bandwidth leaves your line: ~3–8 Mbps for 1080p, ~15–35 Mbps for 4K.
-
-## Pitfalls (each cost a debugging session)
-
-- **Launchers must hard-code the project venv.** A bare `python` resolves by
-  ambient PATH order (Python313/314, Hermes venv) and the winner may lack
-  `discord.py` → `ModuleNotFoundError` on double-click. The agent shell is a
-  false green (it prepends the Hermes venv) — validate under the real registry PATH.
-- **Never run the NAS library scan on the event loop** (~60s for 1.2k movies /
-  16k episodes → Discord's 3s ack deadline kills `/play`). Persistent
-  `library_cache.json` + startup preload + background refresh + `asyncio.to_thread`.
-- **Route by actual container, not extension** — stream-rip `.mp4` files are
-  often MPEG-TS; browsers can't demux raw TS. `probe_media` reads ffprobe's
-  `format_name`.
-- **hls.js does not propagate playlist query params to segments** — inject the
-  token via `xhrSetup` or every segment 403s while the playlist returns 200.
-- **A track switch must not move the HLS origin** and must not rewrite the
-  shared clock — `gestureMuted` is a hard mute; a timed suppress window loses.
-- Text/ext subtitle changes need **no re-encode and no reload**: only a BURN
-  change bumps `track_gen`.
-- Native Windows tools can't read MSYS paths (`X:/...`, never `/x/...`).
-
-## Notes
-
-- Uses its OWN bot token — it cannot share the Hermes bot token (Discord
-  disconnects two processes on one token).
-- Sessions persist to `sessions.json`; resume positions survive restarts.
-- Dev mode: `WATCHPARTY_DEV=1` enables `POST /api/dev/session` for testing
-  without Discord.
-
-## Commands (secondary interface)
-
-`/play`, `/pause`, `/resume`, `/seek`, `/status`, `/end`, `/host`, `/hostlink`,
-`/tracks`, `/audio`, `/subs` (same as the host dropdown — sets for everyone), `/library`.
-`/play` takes `binge` (default on for TV): the rest of the season is queued and
-plays back-to-back — but the queue itself lives in the web app (rail), not here.
+MIT — see [LICENSE](LICENSE).

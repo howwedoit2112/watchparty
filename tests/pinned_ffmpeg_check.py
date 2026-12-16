@@ -8,13 +8,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-REPO = Path(r"D:\AISHIT\hermesworkspace\projects\watchparty")
-SB = Path(os.environ["LOCALAPPDATA"]) / "hermes" / "cache" / "scratch" / "wp_pin_sb"
+REPO = Path(__file__).resolve().parent.parent
+SB = Path(tempfile.gettempdir()) / "wp_pin_sb"
 TOK = "sbtok_pin_check"
 PORT = 8097
 TITLE = "The Lord of the Rings - The Fellowship of the Ring (2001)"  # 4K HEVC -> transcode

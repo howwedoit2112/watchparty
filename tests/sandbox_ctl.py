@@ -7,10 +7,11 @@ kill/relaunch, they never push. Port 8090 (live) is never touched.
 """
 import os
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
-SANDBOX = Path(os.environ["LOCALAPPDATA"]) / "hermes" / "cache" / "scratch" / "wp_shelf_sandbox"
+SANDBOX = Path(tempfile.gettempdir()) / "wp_shelf_sandbox"
 SESSIONS_JSON = SANDBOX / "sessions.json"
 ERR_LOG = SANDBOX / "sandbox.err.log"
 PORT = 8091

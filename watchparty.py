@@ -58,7 +58,7 @@ FFPROBE_BIN = CONFIG.get("ffprobe") or "ffprobe"
 MOVIES_DIR = Path(CONFIG.get("movies_dir", "X:/Movies"))
 TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
 BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
-BASE_URL = (CONFIG.get("base_url") or f"http://192.168.50.29:{PORT}").rstrip("/")
+BASE_URL = (CONFIG.get("base_url") or f"http://127.0.0.1:{PORT}").rstrip("/")
 AUTH_TOKEN = CONFIG.get("auth_token", "")
 
 # ---------------------------------------------------------------- logging

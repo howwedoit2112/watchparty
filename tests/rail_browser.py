@@ -13,7 +13,7 @@ binge session (season queued), then asserts the rail DOM:
 
 Usage: python tests/rail_browser.py <auth_token> [base_url] [cdp_port]
 """
-import asyncio, json, shutil, subprocess, sys, time, urllib.request
+import asyncio, json, shutil, subprocess, sys, tempfile, time, urllib.request
 
 import websockets
 
@@ -21,7 +21,7 @@ TOK = sys.argv[1] if len(sys.argv) > 1 else ""
 BASE = (sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8090").rstrip("/")
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9291
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-SCRATCH = r"C:\Users\Derek\AppData\Local\hermes\cache\scratch"
+SCRATCH = tempfile.gettempdir()
 PROFILE = f"{SCRATCH}\\chrome_wp_rail"
 PASS, FAIL = [], []
 

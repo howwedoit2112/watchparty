@@ -148,6 +148,14 @@
   #libHistory { margin-bottom:10px; padding-bottom:6px; border-bottom:1px solid var(--border); }
   #libList .libRow.hist { font-size:12px; color:var(--dim); }
   #libList .libRow.hist:hover { background:transparent; }
+  /* #libHistory is a sibling of #libList, so the #libList row rules never reach
+     it: without its own flex layout the Play button inherited .btn's large
+     padding and overlapped the title. Keep these local to the drawer history. */
+  #libHistory .libRow { display:flex; align-items:center; gap:6px; padding:7px 6px;
+                        border-bottom:1px solid var(--border); font-size:12px; color:var(--dim); }
+  #libHistory .libRow > span:first-child { flex:1; min-width:0; white-space:nowrap;
+                        overflow:hidden; text-overflow:ellipsis; }
+  #libHistory .libRow .libPlay { flex:none; font-size:12px; padding:2px 8px; }
   .hist-meta { flex:none; color:var(--dim); font-size:11px; }
   #libSearch { width:100%; padding:8px; margin-bottom:8px; background:var(--bg,#000);
                color:inherit; border:1px solid var(--border); border-radius:6px; }
@@ -456,7 +464,7 @@ function setSource(sid_, stream, offset){
         console.error('hls fatal:', data.type, data.details);
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad(Math.max(0, video.currentTime || 0));
         else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-        else showErr('Video encoder error. Try Re-sync, or ask Hermes to check ffmpeg logs.');
+        else showErr('Video encoder error. Try Re-sync, or check the server ffmpeg logs.');
       }
     });
   } else {
@@ -1606,7 +1614,7 @@ video.addEventListener('error', () => {
   if (mediaRetryGen !== mg) { mediaRetryGen = mg; mediaRetries = 0; deadLinkShown = false; }
   const idleBrowse = !!(session && session.shelf && !(session.has_media ?? session.title));
   if (!session || !session.id || !session.stream || idleBrowse || session.state === 'ended') {
-    showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+    showErr('Video failed to load. Try Re-sync, or tell the host the stream errored.');
     return;
   }
   // A 404 on the stream means THIS SESSION NO LONGER EXISTS: every /watch or
@@ -1624,10 +1632,10 @@ video.addEventListener('error', () => {
       return;
     }
     if (mediaRetries < 2) retryMedia();
-    else showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+    else showErr('Video failed to load. Try Re-sync, or tell the host the stream errored.');
   }).catch(() => {   // probe itself failed (offline blip): treat as transient
     if (mediaRetries < 2) retryMedia();
-    else showErr('Video failed to load. Try Re-sync, or tell Hermes the stream errored.');
+    else showErr('Video failed to load. Try Re-sync, or tell the host the stream errored.');
   });
 });
 

@@ -17,7 +17,7 @@ Checks:
   5. Viewer pick is local: the server's party sub_choice stays 'off'
      (hosts set for everyone via the dropdown — see tests/subsync_e2e.py).
 """
-import asyncio, json, subprocess, sys, urllib.request, urllib.error, shutil
+import asyncio, json, os, subprocess, sys, tempfile, urllib.request, urllib.error, shutil
 
 import websockets
 
@@ -26,7 +26,7 @@ SID = sys.argv[2] if len(sys.argv) > 2 else None      # None -> discover below
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9229   # NOT 9222 (Obscura owns it)
 BASE = sys.argv[4] if len(sys.argv) > 4 else "127.0.0.1:8090"
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-PROFILE = r"C:\Users\Derek\AppData\Local\hermes\cache\scratch\chrome_wp_test2"
+PROFILE = os.path.join(tempfile.gettempdir(), "chrome_wp_test2")
 
 
 def discover_session(host=BASE):

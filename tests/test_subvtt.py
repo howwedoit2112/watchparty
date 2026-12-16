@@ -1,11 +1,25 @@
-"""Offline check: .ass/.srt -> WebVTT conversion on REAL library files."""
+"""Offline check: .ass/.srt -> WebVTT conversion on REAL library files.
+
+Reads the media roots from config.json (copy config.example.json first) and
+expects one .ass sidecar in the TV library; set WP_TEST_ASS to override the
+path to any .ass/.ssa file.
+"""
+import json
+import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(r"D:\AISHIT\hermesworkspace\projects\watchparty")))
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
 import watchparty as wp  # noqa: E402
 
-ASS = Path(r"X:\TV Shows\The Apothecary Diaries {tmdb-220542}\Season 01\The Apothecary Diaries - S01E04 - The Threat.eng.ass")
+_cfg = json.loads((REPO / "config.json").read_text(encoding="utf-8"))
+ASS = Path(os.environ.get("WP_TEST_ASS") or (
+    Path(_cfg.get("tv_dir", "TV")) /
+    "The Apothecary Diaries {tmdb-220542}" / "Season 01" /
+    "The Apothecary Diaries - S01E04 - The Threat.eng.ass"))
+if not ASS.exists():
+    raise SystemExit(f"test asset not found: {ASS} (set WP_TEST_ASS to any .ass file)")
 
 text = ASS.read_text(encoding="utf-8", errors="replace")
 vtt = wp._to_vtt(text, ".ass", 0.0)

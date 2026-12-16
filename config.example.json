@@ -5,5 +5,7 @@
   "movies_dir": "X:/Movies",
   "tv_dir": "X:/TV Shows",
   "bot_token": "",
-  "auth_token": ""
+  "auth_token": "",
+  "ffmpeg": "",
+  "ffprobe": ""
 }

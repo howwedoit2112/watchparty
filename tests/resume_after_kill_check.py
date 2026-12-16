@@ -1,4 +1,4 @@
-"""Prove the HLS resume fix: kill the encoder mid-encode and assert that
+r"""Prove the HLS resume fix: kill the encoder mid-encode and assert that
 ensure_hls_runner() continues from the frontier instead of (a) leaving the
 party dead-ended at the frontier, or (b) wiping hours of segments.
 
@@ -11,12 +11,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 
-REPO = Path(r"D:\AISHIT\hermesworkspace\projects\watchparty")
-SB = Path(os.environ["LOCALAPPDATA"]) / "hermes" / "cache" / "scratch" / "wp_resume_sb"
+REPO = Path(__file__).resolve().parent.parent
+SB = Path(tempfile.gettempdir()) / "wp_resume_sb"
 TOK = "sbtok_resume_check"
 PORT = 8097
 TITLE = "The Lord of the Rings - The Fellowship of the Ring (2001)"
@@ -46,8 +47,8 @@ def prep():
         # exercises the PATH build (the known-bad 9.0.1)
         "ffmpeg": repo_cfg.get("ffmpeg"), "ffprobe": repo_cfg.get("ffprobe"),
         "port": PORT, "bind": "127.0.0.1", "base_url": f"http://127.0.0.1:{PORT}",
-        "movies_dir": "//192.168.50.28/Media/Movies",
-        "tv_dir": "//192.168.50.28/Media/TV Shows",
+        "movies_dir": repo_cfg.get("movies_dir"),
+        "tv_dir": repo_cfg.get("tv_dir"),
         "bot_token": "", "auth_token": TOK,
     }
     (SB / "config.json").write_text(json.dumps(cfg, indent=2))

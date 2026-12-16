@@ -36,7 +36,7 @@ Usage:
 
 Exit code 0 = all pass (or skip); 1 = regression found.
 """
-import asyncio, json, shutil, subprocess, sys, time, urllib.error, urllib.request
+import asyncio, json, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 import websockets
 
@@ -44,7 +44,7 @@ TOK = sys.argv[1] if len(sys.argv) > 1 else ""
 BASE = (sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:8090").rstrip("/")
 CDP_PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 9241
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-SCRATCH = r"C:\Users\Derek\AppData\Local\hermes\cache\scratch"
+SCRATCH = tempfile.gettempdir()
 
 PASS, FAIL = [], []
 
