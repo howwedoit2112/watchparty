@@ -50,6 +50,8 @@ TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
 BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
 BASE_URL = (CONFIG.get("base_url") or f"http://192.168.50.29:{PORT}").rstrip("/")
 AUTH_TOKEN = CONFIG.get("auth_token", "")
+# Video encoder: h264_nvenc (NVIDIA GPU) or libx264 (portable CPU).
+VIDEO_ENCODER = (CONFIG.get("video_encoder") or "h264_nvenc").lower()
 
 # ---------------------------------------------------------------- logging
 # This app used to report everything through bare print() and the launcher
@@ -1241,6 +1243,16 @@ def find_item(query: str, season: int | None, episode: int | None):
 HLS_ROOT = BASE / "hls"
 HLS_SEG_SECONDS = 4.0
 
+def _video_encode_args() -> list:
+    """Encoder args for transcodes/burn-ins. libx264 = CPU fallback, h264_nvenc = GPU."""
+    if VIDEO_ENCODER == "libx264":
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                "-maxrate", "10M", "-bufsize", "16M",
+                "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+    return ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
+            "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
+            "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+
 def _ffmpeg_src_args(s: Session, start: float) -> list:
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
     if start > 0.5:
@@ -1263,15 +1275,11 @@ def _ffmpeg_src_args(s: Session, start: float) -> list:
         # onto the video. This re-encodes video even when the codec is h264.
         args += ["-filter_complex", f"[0:v:0][0:{burn_idx}]overlay[vout]",
                  "-map", "[vout]",
-                 "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
-                 "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
-                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+                 *_video_encode_args()]
     elif s.copy_video:
         args += ["-c:v", "copy"]
     else:
-        args += ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
-                 "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
-                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+        args += [*_video_encode_args()]
 
     # ---- audio: per-TRACK copy decision (a Japanese DTS track must encode
     # even when the English AAC default could be copied) ------------------
