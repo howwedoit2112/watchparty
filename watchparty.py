@@ -20,10 +20,13 @@ Resume semantics:
 """
 import asyncio
 import json
+import logging
+import logging.handlers
 import os
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -47,6 +50,43 @@ TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
 BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
 BASE_URL = (CONFIG.get("base_url") or f"http://192.168.50.29:{PORT}").rstrip("/")
 AUTH_TOKEN = CONFIG.get("auth_token", "")
+
+# ---------------------------------------------------------------- logging
+# This app used to report everything through bare print() and the launcher
+# starts python with `start /min` — so every line went into a minimized
+# console window that nobody reads. The launcher even advertised
+# C:\watchparty\server.log, a file nothing ever wrote (0 bytes since 10/11).
+# One rotating file (plus the console, for when it IS watched) fixes that.
+LOG_DIR = BASE / "logs"
+LOG_FILE = LOG_DIR / "watchparty.log"
+LOG_FORMAT = "%(asctime)s %(levelname)-7s %(name)s: %(message)s"
+
+
+def _setup_logging() -> "logging.Logger":
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter(LOG_FORMAT, "%Y-%m-%d %H:%M:%S")
+    fh = logging.handlers.RotatingFileHandler(
+        LOG_FILE, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8")
+    fh.setFormatter(fmt)
+    fh.setLevel(logging.INFO)
+    handlers: list = [fh]
+    stream = sys.stdout or sys.stderr
+    if stream is not None:                  # pythonw leaves both None
+        sh = logging.StreamHandler(stream)
+        sh.setFormatter(fmt)
+        sh.setLevel(logging.INFO)
+        handlers.append(sh)
+    root = logging.getLogger()
+    root.handlers[:] = handlers
+    root.setLevel(logging.INFO)
+    # uvicorn.access fires on EVERY request — including one per HLS segment,
+    # i.e. thousands per movie. Third-party chatter stays out of the file.
+    for noisy in ("uvicorn.access", "discord", "discord.gateway", "discord.client", "websockets"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    return logging.getLogger("watchparty")
+
+
+log = _setup_logging()
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".m4v", ".mov", ".wmv", ".ts", ".mpg", ".mpeg"}
 POSTER_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -134,7 +174,7 @@ def _load_library_disk():
         if data and data.get("movies") is not None and data.get("shows") is not None:
             return data, float(blob.get("ts", 0))
     except Exception as e:
-        print(f"[watchparty] library cache load failed: {e}")
+        log.warning("library cache load failed: %s", e)
     return None, 0.0
 
 
@@ -145,7 +185,7 @@ def _save_library_disk(data, ts):
             json.dump({"ts": ts, "data": data}, f)
         os.replace(tmp, LIB_CACHE_FILE)
     except Exception as e:
-        print(f"[watchparty] library cache save failed: {e}")
+        log.warning("library cache save failed: %s", e)
 
 
 def _refresh_library_offloop():
@@ -166,10 +206,10 @@ def _refresh_library_offloop():
                 _LIBRARY["data"] = data
                 _LIBRARY["ts"] = time.time()
             _save_library_disk(data, time.time())
-            print(f"[watchparty] library refreshed in {time.time()-t0:.1f}s "
-                  f"({len(data['movies'])} movies, {len(data['shows'])} shows)")
+            log.info("library refreshed in %.1fs (%d movies, %d shows)",
+                     time.time() - t0, len(data["movies"]), len(data["shows"]))
         except Exception as e:
-            print(f"[watchparty] library refresh failed: {e}")
+            log.exception("library refresh failed")
         finally:
             _LIB_REFRESHING.clear()
 
@@ -187,8 +227,8 @@ def ensure_library_loaded():
             _LIBRARY["data"] = data
             _LIBRARY["ts"] = ts
         age = time.time() - ts
-        print(f"[watchparty] library loaded from cache "
-              f"({len(data['movies'])} movies, {len(data['shows'])} shows, {age/3600:.1f}h old)")
+        log.info("library loaded from cache (%d movies, %d shows, %.1fh old)",
+                 len(data["movies"]), len(data["shows"]), age / 3600)
     # kick a background refresh if the disk copy is stale (or absent)
     if data is None or time.time() - ts > LIB_TTL:
         _refresh_library_offloop()
@@ -357,7 +397,7 @@ def probe_media(path: str) -> dict:
         info["audio_tracks"] = audio_tracks
         info["sub_tracks"] = sub_tracks
     except Exception as e:
-        print(f"[watchparty] probe failed for {path}: {e}")
+        log.warning("probe failed for %s: %s", path, e)
     return info
 
 # ---------------------------------------------------------------- sessions
@@ -559,7 +599,7 @@ def save_sessions():
         tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, PERSIST_PATH)
     except Exception as e:
-        print(f"[watchparty] save_sessions failed: {e}")
+        log.error("save_sessions failed: %s", e, exc_info=True)
 
 def load_sessions():
     """Restore sessions from disk (resume across server restarts)."""
@@ -619,7 +659,116 @@ def load_sessions():
                 s.state = "paused"
             SESSIONS[s.id] = s
     except Exception as e:
-        print(f"[watchparty] load_sessions failed: {e}")
+        log.error("load_sessions failed: %s", e, exc_info=True)
+
+# ---------------------------------------------------------------- play history
+# "Last played" that OUTLIVES a party. sessions.json dies with the session; this
+# is the Plex-ish record of what actually got watched on this box — newest first,
+# one row per distinct title/episode (a re-watch bumps the row to the top instead
+# of duplicating it), capped at HISTORY_MAX. Written on every media start and
+# refreshed with the position when the media ends, the session dies, or the host
+# pauses — never on a tick, or the file would be rewritten every second.
+HISTORY_PATH = BASE / "history.json"
+HISTORY_MAX = 20
+HISTORY: list[dict] = []
+
+
+def _history_key(e: dict) -> tuple:
+    return (e.get("kind"), (e.get("show") or "").lower(), e.get("season"),
+            e.get("episode"), (e.get("title") or "").lower())
+
+
+def _hlabel(e: dict) -> str:
+    if e.get("kind") == "show" and e.get("season") is not None and e.get("episode") is not None:
+        return f"{e.get('show')} \u2014 S{int(e['season']):02d}E{int(e['episode']):02d} {e.get('title') or ''}".strip()
+    return e.get("title") or "unknown"
+
+
+def history_load():
+    global HISTORY
+    try:
+        if HISTORY_PATH.is_file():
+            blob = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+            rows = blob.get("items") if isinstance(blob, dict) else blob
+            HISTORY = [r for r in (rows or []) if isinstance(r, dict)][:HISTORY_MAX]
+    except Exception as e:
+        log.error("history load failed: %s", e, exc_info=True)
+        HISTORY = []
+    log.info("history: %d entries loaded", len(HISTORY))
+
+
+def _history_save():
+    try:
+        tmp = HISTORY_PATH.with_name(HISTORY_PATH.name + ".tmp")
+        tmp.write_text(json.dumps({"items": HISTORY[:HISTORY_MAX]}, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, HISTORY_PATH)      # atomic — same lesson as sessions.json
+    except Exception as e:
+        log.error("history save failed: %s", e, exc_info=True)
+
+
+def history_touch(s: "Session"):
+    """Record (or bump to the top) an entry for the media `s` is NOW on."""
+    item = getattr(s, "item", None)
+    if not item:
+        return                              # browse session: nothing played yet
+    kind = "show" if (s.show_title and s.season is not None and s.episode is not None) else "movie"
+    entry = {
+        "ts": time.time(),
+        "kind": kind,
+        "title": item.get("title"),
+        "show": s.show_title,
+        "season": s.season,
+        "episode": s.episode,
+        "duration": round(float(s.duration or 0), 1),
+        "progress": round(float(s.progress()), 1),
+        "sid": s.id,
+    }
+    key = _history_key(entry)
+    for i, old in enumerate(HISTORY):
+        if _history_key(old) == key:
+            HISTORY.pop(i)
+            break
+    HISTORY.insert(0, entry)
+    del HISTORY[HISTORY_MAX:]
+    _history_save()
+    log.info("history: now playing %s", _hlabel(entry))
+
+
+def history_progress(s: "Session", finished: bool = False):
+    """Update the stored position for the media `s` is on. Never adds a row."""
+    item = getattr(s, "item", None)
+    if not item:
+        return
+    kind = "show" if (s.show_title and s.season is not None and s.episode is not None) else "movie"
+    key = _history_key({"kind": kind, "show": s.show_title, "season": s.season,
+                        "episode": s.episode, "title": item.get("title")})
+    for row in HISTORY:
+        if _history_key(row) != key:
+            continue
+        if finished:
+            row["progress"] = row.get("duration") or round(float(s.duration or 0), 1)
+            row["done"] = True
+        else:
+            row["progress"] = round(float(s.progress()), 1)
+            if s.duration:
+                row["duration"] = round(float(s.duration), 1)
+        _history_save()
+        return
+
+
+def history_payload(limit: int = HISTORY_MAX) -> list[dict]:
+    """Client-safe rows: labels + progress only, no file paths / poster paths."""
+    try:
+        n = max(1, min(int(limit or HISTORY_MAX), HISTORY_MAX))
+    except (TypeError, ValueError):
+        n = HISTORY_MAX
+    return [{
+        "ts": e.get("ts"), "kind": e.get("kind"), "title": e.get("title"),
+        "show": e.get("show"), "season": e.get("season"), "episode": e.get("episode"),
+        "progress": e.get("progress"), "duration": e.get("duration"),
+        "done": bool(e.get("done")), "label": _hlabel(e),
+    } for e in HISTORY[:n]]
 
 def _auth_ok(token: str | None) -> bool:
     if not AUTH_TOKEN:
@@ -697,6 +846,12 @@ async def _end_session(s: Session):
     if s.state == "playing":
         s.offset = s.progress()
     s.state = "ended"
+    # Roll the position into history BEFORE the item goes away: a party that
+    # was stopped 12 minutes into an episode should remember those 12 minutes.
+    history_progress(s, finished=bool(s.duration) and s.offset >= s.duration - 1.0)
+    log.info("session %s ended: %s at %.0fs/%s", s.id,
+             _label(s.item, s.show_title, s.season, s.episode) if s.item else "(no media)",
+             s.offset, f"{s.duration:.0f}s" if s.duration else "?")
     # snapshot peers BEFORE dropping the registry — broadcast() and the close
     # loop both read SESSION_WS, so popping first made them no-ops: nobody's
     # player was ever told the session ended ("everyone's player will close
@@ -849,6 +1004,7 @@ async def _advance_session(s: Session) -> bool:
             await broadcast(s)
             return False
         p = await asyncio.to_thread(probe_media, item["file"])   # blocking ffprobe
+        history_progress(s, finished=True)      # the episode that just finished
         stop_hls_runner(s)
         _wipe_hls_dir(s)
         s.item = item
@@ -881,6 +1037,9 @@ async def _advance_session(s: Session) -> bool:
         if s.delivery != "direct":
             ensure_hls_runner(s, 0.0)
         save_sessions()
+        history_touch(s)                        # a binge advance is a new "last played"
+        log.info("session %s advanced: %s (state=%s, clients=%d)", s.id,
+                 _label(item, s.show_title, s.season, s.episode), s.state, s.clients())
         await broadcast(s)
         await _broadcast_chat(s, _sys_msg(
             s, f"⏭ Now playing: {_label(item, s.show_title, s.season, s.episode)}"))
@@ -953,7 +1112,7 @@ async def _queue_watchdog(sid: str):
             if s.state == "playing" and s.duration > 0 and s.progress() >= s.duration - 0.5:
                 await _advance_session(s)
         except Exception as e:
-            print(f"[watchparty] queue watchdog error: {e}")
+            log.error("queue watchdog error: %s", e, exc_info=True)
 
 async def _rebuild_watchdog(sid: str, gen: int, max_seconds: float = 900.0):
     """Broadcast state while the encoder catches up to the shared position.
@@ -987,7 +1146,7 @@ async def _rebuild_watchdog(sid: str, gen: int, max_seconds: float = 900.0):
             if proc is None or proc.poll() is not None:
                 return              # encode finished (covers the whole file)
     except Exception as e:
-        print(f"[watchparty] frontier watchdog error: {e}")
+        log.error("frontier watchdog error: %s", e, exc_info=True)
 
 async def sweeper():
     """Background cleanup: auto-end finished media, purge long-idle sessions."""
@@ -1008,6 +1167,9 @@ async def sweeper():
                     await _end_session(s)
                 changed = True
             elif not SESSION_WS.get(sid) and now - s.last_activity > 12 * 3600:
+                history_progress(s)
+                log.info("swept idle session %s (no clients for %.1fh)", sid,
+                         (now - s.last_activity) / 3600)
                 stop_hls_runner(s)
                 SESSIONS.pop(sid, None)
                 SESSION_CHAT.pop(sid, None)
@@ -1390,14 +1552,15 @@ def _extract_embedded_subs(s: Session, stream_idx: int) -> str | None:
             capture_output=True, timeout=120,
         )
         if r.returncode != 0:
-            print(f"[watchparty] sub extract failed ({stream_idx}): {r.stderr.decode('utf-8','replace')[-200:]}")
+            log.warning("sub extract failed (stream %s): %s", stream_idx,
+                        r.stderr.decode("utf-8", "replace")[-200:])
             return None
         text = r.stdout.decode("utf-8", "replace")
         if text.strip():
             _EMB_SUB_CACHE[key] = text
             return text
     except Exception as e:
-        print(f"[watchparty] sub extract error: {e}")
+        log.error("sub extract error: %s", e, exc_info=True)
     return None
 
 def _ts_shift(ts: str, shift: float) -> str:
@@ -1514,6 +1677,33 @@ def _ass_clean(text: str) -> str:
     text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
     return text.strip()
 
+@app.get("/api/history")
+async def api_history(limit: int = HISTORY_MAX, t: str | None = None):
+    """Recently played, newest first. Auth-gated like every other data route."""
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    return JSONResponse({"items": history_payload(limit)})
+
+
+@app.get("/api/logs")
+async def api_logs(lines: int = 200, t: str | None = None):
+    """Tail the server log from a phone — this app had NO readable log at all."""
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+    try:
+        n = max(1, min(int(lines or 200), 2000))
+    except (TypeError, ValueError):
+        n = 200
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-n:]
+    except FileNotFoundError:
+        return PlainTextResponse("(no log file yet: %s)" % LOG_FILE, status_code=200)
+    except Exception as e:
+        raise HTTPException(500, f"log read failed: {e}")
+    return PlainTextResponse("".join(tail))
+
+
 @app.get("/api/health")
 async def health():
     return {"ok": True, "sessions": len(SESSIONS), "time": time.time()}
@@ -1552,6 +1742,8 @@ async def dev_session(title: str, season: int | None = None, episode: int | None
                 _ensure_queue_watchdog(s)
     SESSIONS[s.id] = s
     save_sessions()
+    history_touch(s)                   # dev/test sessions show up in history too
+    log.info("dev session %s created (%s)", s.id, s.to_dict().get("title") or f"shelf={shelf}")
     out = s.to_dict()
     out["host_token"] = s.host_token   # dev-only: lets tests build host links
     return JSONResponse(out)
@@ -1563,10 +1755,12 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     # collapse to 1006 in browsers, losing the reason)
     await ws.accept()
     if not _auth_ok(ws.query_params.get("t")):
+        log.warning("ws rejected: bad auth token (sid=%s)", sid)
         await ws.close(code=4403)
         return
     s = SESSIONS.get(sid)
     if not s:
+        log.info("ws connect for unknown/expired session %s", sid)
         await ws.close(code=4004)   # session gone/expired
         return
     is_host = _is_host_token(s, ws.query_params.get("h"))
@@ -1589,6 +1783,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     if is_host:
         s.host_ws = ws
     SESSION_WS.setdefault(s.id, set()).add(ws)
+    log.info("ws join sid=%s viewer=%s host=%s nick=%r clients=%d",
+             s.id, viewer_id, is_host, nick, len(SESSION_WS[s.id]))
     asyncio.create_task(broadcast_viewers(s))   # everyone sees who's here now
     chat_times: list[float] = []   # per-connection chat rate limiter
     try:
@@ -1617,6 +1813,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             if not _host_now() and t in ("play", "pause", "seek", "end", "track",
                                           "queue_add", "queue_clear", "queue_next", "queue_remove",
                                           "shelf_play"):
+                log.debug("ws deny sid=%s viewer=%s: %s is host-only", s.id, viewer_id, t)
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
             changed = True
@@ -1754,6 +1951,9 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                     episode = None
                 item, show, sn, ep = await asyncio.to_thread(
                     find_item, title, season, episode)
+                log.info("shelf_play sid=%s kind=%s title=%r s=%s e=%s -> %s",
+                         s.id, kind, title[:80], season, episode,
+                         "ok" if item else "gone")
                 if item is None:
                     await ws.send_json({"type": "denied", "why": "gone"})
                     await _broadcast_chat(s, _sys_msg(s, f"😕 {title[:80]} is no longer available."))
@@ -1812,6 +2012,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 if s.state == "playing":
                     s.offset = s.progress()
                 s.state = "paused"
+                history_progress(s)      # the paused position is the resume point
                 # keep the runner alive: segments keep growing so any viewer
                 # can resume/seek instantly; the sweeper stops it when idle
             elif t == "seek":
@@ -1895,6 +2096,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         pass
     finally:
         SESSION_WS.get(s.id, set()).discard(ws)
+        log.info("ws leave sid=%s viewer=%s (%d left)", s.id, viewer_id,
+                 len(SESSION_WS.get(s.id, ())))
         # drop this connection from the viewers roster (only if it's still the
         # registered socket for that id — a reconnect with the same id can't
         # happen, but be defensive)
@@ -1925,9 +2128,9 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 async def on_ready():
     try:
         synced = await bot.tree.sync()
-        print(f"[watchparty] logged in as {bot.user} — {len(synced)} commands synced")
+        log.info("logged in as %s — %d commands synced", bot.user, len(synced))
     except Exception as e:
-        print(f"[watchparty] tree sync failed: {e}")
+        log.warning("tree sync failed: %s", e, exc_info=True)
 
 def _fmt_ts(sec: float) -> str:
     sec = max(0, int(sec))
@@ -1956,6 +2159,9 @@ async def play(interaction: discord.Interaction, title: str, season: int | None 
     SESSIONS[s.id] = s
     s.channel_id = interaction.channel_id
     s.host_user = interaction.user.id
+    log.info("session %s created from /play: %s (delivery=%s, %.0fs, ch=%s)",
+             s.id, _label(item, show, sn, ep), s.delivery, s.duration, s.channel_id)
+    history_touch(s)
     # Binge mode: queue the rest of the season so the party auto-continues
     # into the next episode (same link, same chat — no new request needed).
     queued = 0
@@ -2005,6 +2211,7 @@ async def watch(interaction: discord.Interaction, category: Literal["movies", "s
         await _end_session(old)
     s = Session(None, shelf=category)          # no ffprobe on the idle path
     SESSIONS[s.id] = s
+    log.info("session %s created from /watch: shelf=%s (ch=%s)", s.id, category, s.channel_id)
     s.channel_id = interaction.channel_id
     s.host_user = interaction.user.id
     save_sessions()
@@ -2326,6 +2533,7 @@ def _parse_ts(ts: str) -> float | None:
 async def main():
     import uvicorn
     load_sessions()
+    history_load()
     # Restored binges must keep auto-advancing after a restart.
     for s in SESSIONS.values():
         if s.queue:
@@ -2333,14 +2541,16 @@ async def main():
     # Preload the persisted library cache so the FIRST /play is instant.
     # Runs in a thread: a cold NAS must never delay the web/bot coming up.
     asyncio.create_task(asyncio.to_thread(ensure_library_loaded))
-    cfg = uvicorn.Config(app, host=BIND, port=PORT, log_level="warning")
+    # log_config=None -> uvicorn keeps OUR handlers (its default dict would
+    # install fresh stream handlers and the file log would go silent)
+    cfg = uvicorn.Config(app, host=BIND, port=PORT, log_level="warning", log_config=None)
     server = uvicorn.Server(cfg)
     tasks = [asyncio.create_task(server.serve(), name="web"),
              asyncio.create_task(sweeper(), name="sweeper")]
     if BOT_TOKEN:
         tasks.append(asyncio.create_task(bot.start(BOT_TOKEN), name="discord"))
     else:
-        print("[watchparty] no bot token — running web server only (Discord commands disabled)")
+        log.info("no bot token — running web server only (Discord commands disabled)")
     await asyncio.gather(*tasks)
 
 if __name__ == "__main__":
