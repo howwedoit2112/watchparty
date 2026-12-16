@@ -306,6 +306,7 @@
   <div id="err" class="err"></div>
 </div>
 
+<!-- hls.js is Apache-2.0; license served at /static/hls.js.LICENSE.txt -->
 <script src="/static/hls.min.js"></script>
 <script>
 const params = new URLSearchParams(location.search);
@@ -1640,11 +1641,13 @@ video.addEventListener('error', () => {
         fetch(`/api/session/${session.id}${authQ}`, {cache: 'no-store'}).then(sr => {
           if (sr.status === 404) {
             showErr('This party link has expired — the host started a new party. Open the newest link in Discord.');
-          } else {
+          } else if (sr.ok) {
             showErr('Video failed to load — the media file is missing on the server. Tell the host.');
+          } else {
+            showErr('Video failed to load. Try Re-sync, or tell the host the stream errored.');
           }
         }).catch(() => {
-          showErr('This party link has expired — the host started a new party. Open the newest link in Discord.');
+          showErr('Stream check failed — check your connection and try Re-sync.');
         });
       }
       return;

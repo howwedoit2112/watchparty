@@ -6,6 +6,7 @@ The following third-party component is redistributed under its own license.
 ## hls.js (`static/hls.min.js`)
 
 Vendored unmodified as `static/hls.min.js` (hls.js v1.5.20) for HLS playback in the browser.
+The same notice is served to browser clients as `static/hls.js.LICENSE.txt` (`/static/hls.js.LICENSE.txt`).
 
 ```
 Copyright (c) 2017 Dailymotion (http://www.dailymotion.com)

@@ -121,9 +121,11 @@ you want the Discord bot.
 ### Run
 
 ```bash
-# Windows: .venv\Scripts\python.exe watchparty.py
-#          (or run.bat / Start-WatchParty.bat to launch minimized)
-# macOS / Linux: .venv/bin/python watchparty.py
+# Windows (or use run.bat / Start-WatchParty.bat):
+.venv\Scripts\python.exe watchparty.py
+
+# macOS / Linux:
+.venv/bin/python watchparty.py
 ```
 
 Health check: `curl http://127.0.0.1:8090/api/health` → `{"ok": true, ...}`.
@@ -249,4 +251,5 @@ CDP (headless) and are Windows-oriented.
 ## License
 
 Project code is MIT — see [LICENSE](LICENSE). The vendored `static/hls.min.js` is
-hls.js under Apache-2.0 — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+hls.js under Apache-2.0 — see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the
+same notice is served to browser clients at `/static/hls.js.LICENSE.txt`.

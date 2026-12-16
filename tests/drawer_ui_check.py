@@ -156,10 +156,13 @@ async def main():
                       clippedCount: clipped.length, clippedSample: clipped.slice(0, 5)};
             })()""")
 
-            # long-title WRAP proof: filter to the longest row and require >1 line, unclipped
-            await cdp.js("""(() => { const s=document.getElementById('libSearch');
-                                      s.value='Harry Potter and the';
-                                      s.dispatchEvent(new Event('input')); })()""")
+            # long-title WRAP proof: filter to the library's longest title and
+            # require >1 line, unclipped (works for any library, not just one)
+            wrap_q = max((m["title"] for m in lib["movies"]), key=len)
+            await cdp.js(
+                "(() => { const s=document.getElementById('libSearch'); s.value="
+                + json.dumps(wrap_q)
+                + "; s.dispatchEvent(new Event('input')); })()")
             await asyncio.sleep(0.6)
             out["wrap"] = await cdp.js("""(() => {
               const rows = [...document.querySelectorAll('#libList .libRow > span:first-child')]

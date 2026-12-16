@@ -12,6 +12,13 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 
+rem Scrub inherited env BEFORE using the venv python: PYTHONPATH/PYTHONHOME can
+rem shadow or break it, and the dev-only endpoint must stay off for a launch.
+set "PYTHONPATH="
+set "PYTHONHOME="
+set "VIRTUAL_ENV="
+set "WATCHPARTY_DEV=0"
+
 rem Read the configured port (default 8090) so the double-start guard covers it.
 set "PORT=8090"
 if exist "config.json" (
@@ -24,13 +31,6 @@ if not errorlevel 1 (
   echo WatchParty already listening on :%PORT% - not starting again.
   exit /b 1
 )
-
-rem Scrub inherited env: PYTHONPATH can shadow the venv, and the dev-only
-rem endpoint must stay off for a normal launch.
-set "PYTHONPATH="
-set "PYTHONHOME="
-set "VIRTUAL_ENV="
-set "WATCHPARTY_DEV=0"
 
 start "WatchParty" /min ".venv\Scripts\python.exe" watchparty.py
 echo Started on :%PORT%. Log: %~dp0logs\watchparty.log

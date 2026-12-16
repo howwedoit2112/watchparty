@@ -64,7 +64,10 @@ def _pinned_tool(key: str) -> str:
     raw = str(CONFIG.get(key) or "").strip()
     if not raw:
         raise SystemExit(f"config.json: {key!r} is required - pin an absolute path to a known-good binary")
-    if not Path(raw).is_file():
+    path = Path(raw)
+    if not path.is_absolute():
+        raise SystemExit(f"config.json: {key} must be an absolute path: {raw}")
+    if not path.is_file():
         raise SystemExit(f"config.json: {key} does not exist: {raw}")
     return raw
 
@@ -811,13 +814,21 @@ def history_payload(limit: int = HISTORY_MAX) -> list[dict]:
 def _is_local_request(request: Request) -> bool:
     """True only for direct loopback requests, not proxied/tunneled traffic."""
     client = (request.client.host if request.client else "") or ""
-    if client not in ("127.0.0.1", "::1"):
+    local_ok = client in ("127.0.0.1", "::1")
+    if not local_ok and BIND not in ("", "0.0.0.0", "::", "localhost"):
+        # A server bound to one specific local address (e.g. 192.168.x.x) is
+        # only reachable on that address; allow the same-host client there.
+        local_ok = client == BIND
+    if not local_ok:
         return False
     # cloudflared / a local reverse proxy also connects from loopback: reject
     # anything carrying forwarding headers so remote callers cannot pose as local.
-    for h in ("cf-connecting-ip", "x-forwarded-for", "forwarded"):
+    for h in ("cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip"):
         if request.headers.get(h):
             return False
+    # Browsers attach Origin to cross-site POSTs; control hooks are not browser calls.
+    if request.headers.get("origin"):
+        return False
     return True
 
 
@@ -1065,10 +1076,14 @@ async def _advance_session(s: Session) -> bool:
             save_sessions()
             await broadcast(s)
             return False
+        # Snapshot the previous playhead BEFORE the probe await: while a slow
+        # ffprobe runs the old session keeps playing, and checking afterwards
+        # could mark a manually skipped episode as finished.
+        prev_finished = bool(s.duration) and s.progress() >= s.duration - 1.0
         p = await asyncio.to_thread(probe_media, item["file"])   # blocking ffprobe
         # Only mark done when the playhead actually reached the end; a host
         # Skip also comes through here and must keep position as in-progress.
-        history_progress(s, finished=bool(s.duration) and s.progress() >= s.duration - 1.0)
+        history_progress(s, finished=prev_finished)
         stop_hls_runner(s)
         _wipe_hls_dir(s)
         s.item = item
@@ -1631,15 +1646,14 @@ async def api_refresh(request: Request):
 
 def checkpoint_sessions() -> None:
     """Snapshot live playback positions and persist them (graceful restart)."""
-    changed = False
     for s in list(SESSIONS.values()):
         if s.state == "playing":
             s.offset = s.progress()
             s.state = "paused"
             history_progress(s)
-            changed = True
-    if changed:
-        save_sessions()
+    # Always persist: a session paused via Discord may have a newer in-memory
+    # offset than sessions.json even though nothing is "playing".
+    save_sessions()
 
 
 @app.post("/api/checkpoint")
@@ -1647,6 +1661,10 @@ async def api_checkpoint(request: Request):
     # Local-only graceful-shutdown hook: a hard kill would restore the last
     # persisted offset instead of where the room actually was.
     if not _is_local_request(request):
+        raise HTTPException(403, "local only")
+    # Custom header forces a CORS preflight for browser callers (we send no CORS
+    # headers), so a random page cannot pause every session on the host.
+    if request.headers.get("x-watchparty-local") != "1":
         raise HTTPException(403, "local only")
     checkpoint_sessions()
     return JSONResponse({"ok": True})
@@ -2493,6 +2511,7 @@ async def pause(interaction: discord.Interaction):
         s.offset = s.progress()
     s.state = "paused"
     history_progress(s)          # keep the saved resume point current
+    save_sessions()              # Discord pauses bypass the ws save path
     await broadcast(s)
     await interaction.response.send_message(f"⏸️ Paused at {_fmt_ts(s.offset)}")
 
