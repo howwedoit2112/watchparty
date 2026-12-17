@@ -1691,13 +1691,27 @@ def _request_nick(request: Request) -> str | None:
         return None
 
 
+_AUDIT_SAFE_QUERY_VALUES = {"title", "season", "episode", "binge", "shelf",
+                            "lines", "limit", "cat"}
+_AUDIT_DROP_QUERY = {"t", "h", "token", "auth", "access_token", "api_key",
+                     "apikey", "key", "secret", "code", "password"}
+
+
 def _audit_query_detail(request: Request) -> str:
-    drop = {"t", "h", "token", "auth"}
+    """Query summary for the audit log: only allowlisted values, never secrets."""
     parts = []
     for k, v in request.query_params.items():
-        if k.lower() in drop:
+        kl = k.lower()
+        if kl in _AUDIT_DROP_QUERY:
             continue
-        parts.append(f"{k}={str(v)[:80]}")
+        if kl in _AUDIT_SAFE_QUERY_VALUES:
+            val = str(v)[:80]
+            if "://" in val or "t=" in val.lower():
+                parts.append(k)
+            else:
+                parts.append(f"{k}={val}")
+        else:
+            parts.append(k)        # name only — an unknown param may be a credential
         if len(parts) >= 5:
             break
     return " ".join(parts)
@@ -1708,7 +1722,9 @@ async def _audit_http(request: Request, call_next):
     response = await call_next(request)
     try:
         path = request.url.path
-        if path.startswith("/api/") and not path.startswith(_AUDIT_SKIP_PREFIXES):
+        poll_session = request.method == "GET" and path.startswith("/api/session/")
+        if (path.startswith("/api/") and not path.startswith(_AUDIT_SKIP_PREFIXES)
+                and not poll_session):
             actor = _request_nick(request) or "web"
             if request.method != "GET" and _is_local_request(request):
                 actor = "local-hook"
@@ -2445,6 +2461,11 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     nick = _nick_from_ws(ws)
     viewer_id = str(uuid.uuid4())[:6]   # stable for this connection's life
     ws_ip = ws.client.host if ws.client else None
+
+    def _who_now() -> str:
+        """Current display name for this connection (roster nickname, then cookie)."""
+        ent_now = SESSION_VIEWERS.get(s.id, {}).get(viewer_id) or {}
+        return ent_now.get("nickname") or nick or ("host" if _host_now() else viewer_id)
     # Register AFTER hello succeeds: a dead socket that fails the very first
     # write must not leave a ghost entry in the roster (it would never reach
     # the try/finally that cleans entries up).
@@ -2486,10 +2507,12 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                                           "queue_add", "queue_clear", "queue_next", "queue_remove",
                                           "shelf_play"):
                 log.debug("ws deny sid=%s viewer=%s: %s is host-only", s.id, viewer_id, t)
-                audit(f"denied {t}", actor=nick or viewer_id, source="web",
+                audit(f"denied {t}", actor=_who_now(), source="web",
                       detail=f"{s.id[:8]} host-only", ok=False, ip=ws_ip)
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
+            audit_pending = None
+            audit_ok = True
             if t in ("play", "pause", "seek", "track", "queue_add", "queue_clear",
                      "queue_next", "queue_remove", "shelf_play", "end"):
                 bits = []
@@ -2501,10 +2524,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                         bits.append(f"S{data.get('season')}E{data.get('episode')}")
                 elif t == "queue_add":
                     bits.append(f"{str(data.get('show'))[:80]} S{data.get('season')}")
-                actor_now = ((SESSION_VIEWERS.get(s.id, {}).get(viewer_id) or {}).get("nickname")
-                             or nick or ("host" if _host_now() else viewer_id))
-                audit(t, actor=actor_now, source="web",
-                      detail=f"{s.id[:8]} " + " ".join(bits), ip=ws_ip)
+                audit_pending = (t, " ".join(bits))
             changed = True
             if t == "track":
                 # Host switches audio track and/or subtitles for EVERYONE.
@@ -2593,6 +2613,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                         await _broadcast_chat(s, _sys_msg(
                             s, f"📺 Host queued {added} episode(s) of {data.get('show')} — they'll play back-to-back{tail}."))
                     else:
+                        audit_ok = False
                         await ws.send_json({"type": "denied", "why": "queue"})
                     changed = False
             elif t == "queue_remove":
@@ -2607,6 +2628,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                         s.queue.pop(idx)
                         changed = True
                     else:
+                        audit_ok = False
                         changed = False
             elif t == "queue_clear":
                 if _host_now() and s.queue:
@@ -2619,6 +2641,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 if _host_now() and s.queue:
                     await _advance_session(s)   # broadcasts + saves itself
                 else:
+                    audit_ok = False
                     await ws.send_json({"type": "denied", "why": "queue"})
                 changed = False
             elif t == "shelf_play":
@@ -2644,6 +2667,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                          s.id, kind, title[:80], season, episode,
                          "ok" if item else "gone")
                 if item is None:
+                    audit_ok = False
                     await ws.send_json({"type": "denied", "why": "gone"})
                     await _broadcast_chat(s, _sys_msg(s, f"😕 {title[:80]} is no longer available."))
                     changed = False
@@ -2774,10 +2798,18 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                     asyncio.create_task(broadcast_viewers(s))
                 changed = False
             elif t == "end":
+                actor_end = _who_now()
                 await _end_session(s)
+                if audit_pending is not None:
+                    audit("end", actor=actor_end, source="web",
+                          detail=f"{s.id[:8]}", ip=ws_ip, ok=True)
                 return
             else:
                 changed = False
+            if audit_pending is not None:
+                audit(audit_pending[0], actor=_who_now(), source="web",
+                      detail=f"{s.id[:8]} {audit_pending[1]}".rstrip(),
+                      ip=ws_ip, ok=audit_ok)
             if changed:
                 await broadcast(s)
                 save_sessions()

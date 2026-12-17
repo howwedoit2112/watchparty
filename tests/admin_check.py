@@ -36,9 +36,10 @@ def getj(path, method="GET"):
     return json.loads(http(path, method)[1])
 
 
-def no_auth_code(path):
+def no_auth_code(path, method="GET"):
     try:
-        urllib.request.urlopen(f"{BASE}{path}", timeout=10)
+        req = urllib.request.Request(f"{BASE}{path}", method=method)
+        urllib.request.urlopen(req, timeout=10)
         return 200
     except urllib.error.HTTPError as e:
         return e.code
@@ -51,6 +52,16 @@ async def main():
         no_auth_code("/api/admin/overview") == 403)
     chk("/api/admin/requests without token refused",
         no_auth_code("/api/admin/requests") == 403)
+    chk("/api/admin/sessions without token refused",
+        no_auth_code("/api/admin/sessions") == 403)
+    chk("/api/admin/history without token refused",
+        no_auth_code("/api/admin/history") == 403)
+    chk("admin refresh without token refused",
+        no_auth_code("/api/admin/refresh", "POST") == 403)
+    chk("admin checkpoint without token refused",
+        no_auth_code("/api/admin/checkpoint", "POST") == 403)
+    chk("admin end-session without token refused",
+        no_auth_code("/api/admin/session/whatever/end", "POST") == 403)
 
     # A2: page + overview shape
     st, page = http("/admin")
@@ -77,6 +88,9 @@ async def main():
     chk("admin sessions lists created session", row is not None, title)
     chk("session row carries playback fields",
         bool(row) and all(k in row for k in ("label", "state", "delivery", "viewers", "progress", "duration", "queue")))
+
+    # unknown query values must never reach the audit log (credential safety)
+    http("/api/library?foo=NEVER_LOG_THIS_SECRET")
 
     # A4: WS actions audited with who + denied viewer flagged
     host_nick, viewer_nick = "AdminCheckHost", "AdminCheckViewer"
@@ -113,7 +127,10 @@ async def main():
     chk("audit returns newest-first items", isinstance(items, list) and len(items) > 0
         and (len(items) < 2 or items[0].get("ts", 0) >= items[1].get("ts", 0)))
     actors = {e.get("actor") for e in items}
-    chk("host actions attributed to nickname", host_nick in actors)
+    host_actions = [e for e in items if e.get("actor") == host_nick
+                    and e.get("action") in ("play", "pause")]
+    chk("host control actions attributed to nickname",
+        {"play", "pause"} <= {e.get("action") for e in host_actions})
     chk("viewer connect attributed to nickname", viewer_nick in actors)
     viewer_denied = [e for e in items if e.get("actor") == viewer_nick and e.get("ok") is False]
     chk("denied viewer action logged ok=False", bool(viewer_denied)
@@ -123,6 +140,7 @@ async def main():
         {"checkpoint sessions", "end session"})
     blob = json.dumps(audit)
     chk("audit payload excludes auth token", TOK not in blob)
+    chk("unknown query values never logged", "NEVER_LOG_THIS_SECRET" not in blob)
     print(json.dumps({"total": audit.get("total"), "actors": sorted(a for a in actors if a)}, indent=2))
     print(f"\n=== ADMIN CONSOLE: {'ALL PASS' if not F else str(F) + ' FAIL'} ({P} checks) ===")
     return F
