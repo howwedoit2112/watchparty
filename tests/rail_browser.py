@@ -1,8 +1,10 @@
-"""Browser check for the up-next rail (right column) + binge queue UX.
+"""Browser check for the banner layout (now playing + up next) + binge queue UX.
 
 Runs a real headless Chrome as the HOST against a dev-mode server. Creates a
-binge session (season queued), then asserts the rail DOM:
-  R1. rail exists as a right-hand column; now-playing card shows the episode
+binge session (season queued), then asserts the layout DOM:
+  R1. now-playing banner sits above the player; the chat sidebar is a vertical
+      column to the RIGHT of the player; up-next is a banner below the player;
+      the banner shows the episode
   R2. queue list renders every queued episode; #1 is tagged NEXT
   R3. viewers see no queue controls; the host sees skip/clear
   R4. clicking "Skip to next" advances the media and the rail HEADER updates
@@ -104,14 +106,17 @@ async def main():
                                  lambda v: v is not None and v >= 0, timeout=45)
             await asyncio.sleep(2)
 
-            # R1: now playing card
+            # R1: now-playing banner above the player, chat sidebar right of it
             title = await ev("document.getElementById('railTitle').textContent")
             show = await ev("document.getElementById('railShow').textContent")
-            layout = await ev("(() => { const rail = document.getElementById('rail'); const main = document.querySelector('.main-col');"
-                              " const rr = rail.getBoundingClientRect(), mr = main.getBoundingClientRect();"
-                              " return rr.left >= mr.right - 2; })()")
+            layout = await ev("(() => { const np = document.getElementById('rail').getBoundingClientRect();"
+                              " const st = document.getElementById('stage').getBoundingClientRect();"
+                              " const ch = document.getElementById('chatBox').getBoundingClientRect();"
+                              " const up = document.querySelector('.upnext-banner').getBoundingClientRect();"
+                              " return np.bottom <= st.top + 2 && ch.left >= st.right - 2"
+                              "   && ch.height > ch.width && up.top >= st.bottom - 2; })()")
             ok1 = "S01E15" in (title or "") and "Apothecary" in (show or "") and layout is True
-            check("R1 rail right of main, E15", ok1, f"{show} | {title} | right_col={layout}")
+            check("R1 banners + chat right of player, E15", ok1, f"{show} | {title} | layout={layout}")
 
             # R2: list
             rows = json.loads(await ev("JSON.stringify(Array.from(document.querySelectorAll('#railList .rail-item')).map(r => r.textContent))"))
