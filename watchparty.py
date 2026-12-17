@@ -82,6 +82,20 @@ TV_DIR = Path(CONFIG.get("tv_dir", "X:/TV Shows"))
 BOT_TOKEN = CONFIG.get("bot_token", "") or os.environ.get("WATCHPARTY_BOT_TOKEN", "")
 BASE_URL = (CONFIG.get("base_url") or f"http://127.0.0.1:{PORT}").rstrip("/")
 AUTH_TOKEN = CONFIG.get("auth_token", "")
+# HLS video encoder. "nvenc" (default) uses the GPU; "x264" runs libx264 on
+# the CPU, which stays fast when a game is saturating the GPU (NVENC can drop
+# to <0.2x realtime under a 96%-busy GPU, leaving clients buffering forever).
+HLS_ENCODER = str(CONFIG.get("hls_encoder", "nvenc")).strip().lower()
+if HLS_ENCODER not in ("nvenc", "x264"):
+    raise SystemExit("config.json: hls_encoder must be 'nvenc' or 'x264'")
+
+def _hls_video_encoder_args() -> list:
+    if HLS_ENCODER == "x264":
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+    return ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
+            "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
+            "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
 
 # ---------------------------------------------------------------- logging
 # This app used to report everything through bare print() and the launcher
@@ -1164,6 +1178,12 @@ async def _advance_session(s: Session) -> bool:
         s.hls_base = 0.0        # fresh encode from THIS file's origin
         s.hls_gen_at = 0.0
         s.hls_proc = None
+        # Reset per-encode state: a stale hls_prog timestamp from the previous
+        # episode made the first playlist request after advance think the new
+        # encode had been stalled for minutes and kill/restart it (black E08).
+        s.hls_prog = None
+        s.hls_resume = None
+        s.hls_run_from = 0.0
         s.media_gen += 1        # the client's "media changed" signal
         s.offset = 0.0
         s.last_activity = time.time()
@@ -1410,16 +1430,12 @@ def _ffmpeg_src_args(s: Session, start: float, keep_ts: bool = False) -> list:
         # PGS/DVD subs are bitmaps: no text conversion exists, so overlay them
         # onto the video. This re-encodes video even when the codec is h264.
         args += ["-filter_complex", f"[0:v:0][0:{burn_idx}]overlay[vout]",
-                 "-map", "[vout]",
-                 "-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
-                 "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
-                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+                 "-map", "[vout]"]
+        args += _hls_video_encoder_args()
     elif s.copy_video:
         args += ["-c:v", "copy"]
     else:
-        args += ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
-                 "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
-                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
+        args += _hls_video_encoder_args()
 
     # ---- audio: per-TRACK copy decision (a Japanese DTS track must encode
     # even when the English AAC default could be copied) ------------------
@@ -1542,6 +1558,8 @@ def ensure_hls_runner(s: Session, start: float):
         # where this process started encoding: the recycle guard measures a run
         # from here, so a resumed writer gets a full window of its own
         s.hls_run_from = s.hls_base if resume_from is None else resume_from
+        # Start stall detection from this new process, never from the old one.
+        s.hls_prog = None
     except Exception:
         # ffmpeg missing / bad args: don't leak the log handle we just opened
         s.hls_logfh.close()
@@ -1558,6 +1576,7 @@ def stop_hls_runner(s: Session):
         except Exception:
             pass
         s.hls_proc = None
+    s.hls_prog = None
     # close the stderr log handle. It used to be opened inline and never
     # closed: every track switch leaked a file handle, and on Windows an open
     # handle BLOCKS the sweeper from deleting the old ffmpeg log.
