@@ -39,7 +39,11 @@ try {
         $hostAddr = $bind
     }
     $urlHost = $hostAddr
-    if ($hostAddr -match ':' -and $hostAddr -notmatch '^\[') { $urlHost = '[' + $hostAddr + ']' }
+    if ($hostAddr -match ':') {
+        # Zone-scoped IPv6 (fe80::1%12) needs %25 in a URL and bracket literals.
+        $encHost = $hostAddr -replace '%', '%25'
+        if ($encHost -notmatch '^\[') { $urlHost = '[' + $encHost + ']' } else { $urlHost = $encHost }
+    }
     $healthUrl = "http://${urlHost}:${port}/api/health"
 
     function Test-WatchParty {
@@ -54,7 +58,7 @@ try {
     if (-not (Test-WatchParty)) {
         $py = Join-Path $root '.venv\Scripts\python.exe'
         if (-not (Test-Path -LiteralPath $py)) {
-            throw "Project venv missing at $py`nCreate it with: py -3 -m venv `".venv`" then pip install -r requirements.txt"
+            throw "Project venv missing at $py`nCreate it with: py -3.11 -m venv `".venv`" then pip install -r requirements.txt"
         }
         # Scrub inherited Python env for the child so another app's PYTHONPATH
         # cannot shadow the project venv, and keep the dev endpoint off.
