@@ -222,6 +222,7 @@ Start-WatchParty.bat Windows minimized launcher (double-start guard)
 restart.ps1          Windows restart helper
 tests/               protocol, sandbox, security and headless-Chrome UI checks
 scripts/sync_test.py protocol-level sync test
+scripts/open-admin.*  Windows admin-console launcher (starts server if needed, opens app window)
 docs/                screenshots
 THIRD_PARTY_NOTICES.md  hls.js Apache-2.0 notice + license text
 ```
