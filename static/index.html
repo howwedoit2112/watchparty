@@ -2410,7 +2410,13 @@ document.addEventListener('keydown', (e) => {
     }
   }
   const tag = (e.target.tagName || '').toUpperCase();
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  // F/T/M work even when a transport button still has focus (e.g. F right after
+  // clicking the Fullscreen button must be able to exit fullscreen).
+  if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFullscreen(); return; }
+  if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleTheater(); return; }
+  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); return; }
+  if (tag === 'BUTTON') return;
   if (e.code === 'Space') {
     e.preventDefault();
     if (joinBtn.style.display !== 'none') { joinBtn.click(); return; }   // join/start first
@@ -2419,9 +2425,6 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'ArrowRight') { e.preventDefault(); if (amHost) skipBy(30); return; }   // viewers: skip never sticks (drift snaps it) — host-only like the buttons
   if (e.key === 'ArrowLeft')  { e.preventDefault(); if (amHost) skipBy(-10); return; }
-  if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFullscreen(); return; }
-  if (e.key === 't' || e.key === 'T') { e.preventDefault(); toggleTheater(); return; }
-  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); return; }
 });
 
 // Close the socket cleanly on unload so the server pops us from the roster
