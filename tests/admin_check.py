@@ -100,6 +100,8 @@ async def main():
         await ws.recv()
         await ws.send(json.dumps({"t": "play", "offset": 0}))
         await asyncio.sleep(0.4)
+        await ws.send(json.dumps({"t": "seek", "offset": "not-a-number"}))
+        await asyncio.sleep(0.2)
         await ws.send(json.dumps({"t": "pause"}))
         await asyncio.sleep(0.3)
     async with websockets.connect(
@@ -132,6 +134,9 @@ async def main():
     chk("host control actions attributed to nickname",
         {"play", "pause"} <= {e.get("action") for e in host_actions})
     chk("viewer connect attributed to nickname", viewer_nick in actors)
+    bad_seek = [e for e in items if e.get("actor") == host_nick
+                and e.get("action") == "seek" and e.get("ok") is False]
+    chk("malformed control logged ok=False", bool(bad_seek))
     viewer_denied = [e for e in items if e.get("actor") == viewer_nick and e.get("ok") is False]
     chk("denied viewer action logged ok=False", bool(viewer_denied)
         and any("host-only" in (e.get("detail") or "") for e in viewer_denied))

@@ -2466,6 +2466,10 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         """Current display name for this connection (roster nickname, then cookie)."""
         ent_now = SESSION_VIEWERS.get(s.id, {}).get(viewer_id) or {}
         return ent_now.get("nickname") or nick or ("host" if _host_now() else viewer_id)
+
+    def _audit_ws(action: str, bits: str = "", ok: bool = True) -> None:
+        audit(action, actor=_who_now(), source="web",
+              detail=f"{s.id[:8]} {bits}".rstrip(), ip=ws_ip, ok=ok)
     # Register AFTER hello succeeds: a dead socket that fails the very first
     # write must not leave a ghost entry in the roster (it would never reach
     # the try/finally that cleans entries up).
@@ -2507,8 +2511,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                                           "queue_add", "queue_clear", "queue_next", "queue_remove",
                                           "shelf_play"):
                 log.debug("ws deny sid=%s viewer=%s: %s is host-only", s.id, viewer_id, t)
-                audit(f"denied {t}", actor=_who_now(), source="web",
-                      detail=f"{s.id[:8]} host-only", ok=False, ip=ws_ip)
+                _audit_ws(f"denied {t}", "host-only", ok=False)
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
             audit_pending = None
@@ -2714,7 +2717,13 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             elif t == "play":
                 off = data.get("offset")
                 if off is not None:
-                    s.offset = max(0.0, float(off))
+                    try:
+                        s.offset = max(0.0, float(off))
+                    except (TypeError, ValueError):
+                        await ws.send_json({"type": "denied", "why": "bad_offset"})
+                        _audit_ws("play", f"invalid offset={str(off)[:60]}", ok=False)
+                        changed = False
+                        continue
                 # no offset = resume from the session's shared position
                 s.started_at = time.time()
                 s.state = "playing"
@@ -2729,7 +2738,13 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                 # keep the runner alive: segments keep growing so any viewer
                 # can resume/seek instantly; the sweeper stops it when idle
             elif t == "seek":
-                s.offset = max(0.0, float(data.get("offset", 0)))
+                try:
+                    s.offset = max(0.0, float(data.get("offset", 0)))
+                except (TypeError, ValueError):
+                    await ws.send_json({"type": "denied", "why": "bad_offset"})
+                    _audit_ws("seek", f"invalid offset={str(data.get('offset'))[:60]}", ok=False)
+                    changed = False
+                    continue
                 if s.state == "playing":
                     s.started_at = time.time()
                 if s.delivery != "direct":
@@ -2807,9 +2822,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
             else:
                 changed = False
             if audit_pending is not None:
-                audit(audit_pending[0], actor=_who_now(), source="web",
-                      detail=f"{s.id[:8]} {audit_pending[1]}".rstrip(),
-                      ip=ws_ip, ok=audit_ok)
+                _audit_ws(audit_pending[0], audit_pending[1], ok=audit_ok)
             if changed:
                 await broadcast(s)
                 save_sessions()
