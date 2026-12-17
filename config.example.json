@@ -7,5 +7,6 @@
   "bot_token": "",
   "auth_token": "",
   "ffmpeg": "C:/ffmpeg/bin/ffmpeg.exe",
-  "ffprobe": "C:/ffmpeg/bin/ffprobe.exe"
+  "ffprobe": "C:/ffmpeg/bin/ffprobe.exe",
+  "hls_encoder": "nvenc"
 }

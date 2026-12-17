@@ -193,6 +193,7 @@ over HTTPS. `POST /api/refresh` is local-only (loopback allowlist).
 | `bot_token` | the bot's own Discord token; empty disables Discord (web-only) |
 | `ffmpeg` | **required** — absolute path to a pinned `ffmpeg` binary |
 | `ffprobe` | **required** — absolute path to a pinned `ffprobe` binary |
+| `hls_encoder` | HLS video encoder: `nvenc` (default, GPU) or `x264` (CPU; use when the GPU is busy with a game) |
 
 ## Discord commands
 
