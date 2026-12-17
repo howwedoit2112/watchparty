@@ -92,6 +92,7 @@ if HLS_ENCODER not in ("nvenc", "x264"):
 def _hls_video_encoder_args() -> list:
     if HLS_ENCODER == "x264":
         return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                "-maxrate", "10M", "-bufsize", "16M",
                 "-pix_fmt", "yuv420p", "-g", "48", "-keyint_min", "48"]
     return ["-c:v", "h264_nvenc", "-preset", "p3", "-rc", "vbr", "-cq", "21",
             "-b:v", "0", "-maxrate", "10M", "-bufsize", "16M",
@@ -2980,7 +2981,8 @@ async def play(interaction: discord.Interaction, title: str, season: int | None 
             embed.set_thumbnail(url=f"{BASE_URL}/api/poster/{s.id}" + (f"?t={AUTH_TOKEN}" if AUTH_TOKEN else ""))
         except Exception:
             pass
-    mode_note = {"direct": "native", "remux": "remuxing", "transcode": "transcoding (NVENC)"}[s.delivery]
+    transcode_note = "transcoding (x264)" if HLS_ENCODER == "x264" else "transcoding (NVENC)"
+    mode_note = {"direct": "native", "remux": "remuxing", "transcode": transcode_note}[s.delivery]
     embed.set_footer(text=f"Session {s.id} · {mode_note} · host: {interaction.user}")
     await interaction.followup.send(embed=embed)
     # host link goes ONLY to the invoker as an ephemeral message
