@@ -226,7 +226,7 @@
     body:not(.theater) .theater {
       flex: 1 1 auto; min-height: 0; overflow: hidden;
       display: grid; grid-template-columns: minmax(0, 1fr) 340px;
-      grid-template-rows: minmax(0, 1fr) auto auto;
+      grid-template-rows: minmax(0, 1fr) auto auto auto;
       gap: 6px 12px; align-items: stretch;
     }
     body:not(.theater) .main-col { display: contents; }
@@ -249,11 +249,12 @@
       grid-column: 1 / -1; grid-row: 2; padding: 4px 8px; gap: 6px;
     }
     body:not(.theater) .tracks select { padding: 3px 8px; min-height: 28px; font-size: 12.5px; }
-    /* Host/viewer mode text is already reflected in the header pill; keeping
-       this row would cost the player another ~24px. */
-    body:not(.theater) .hint-row { display: none; }
+    /* Hide only the host/viewer hint; #bufferState stays visible so encoder
+       catch-up and track-rebuild pauses still show a reason on desktop. */
+    body:not(.theater) .hint-row { grid-column: 1 / -1; grid-row: 3; }
+    body:not(.theater) #modeHint { display: none; }
     body:not(.theater) .upnext-banner {
-      grid-column: 1 / -1; grid-row: 3; padding: 4px 10px 2px;
+      grid-column: 1 / -1; grid-row: 4; padding: 4px 10px 2px;
     }
     body:not(.theater) .upnext-banner .banner-head { margin-bottom: 2px; }
     body:not(.theater) .upnext-banner .chip-btn { min-height: 26px; padding: 3px 8px; font-size: 11.5px; }
