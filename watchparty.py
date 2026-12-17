@@ -2721,7 +2721,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                         s.offset = max(0.0, float(off))
                     except (TypeError, ValueError):
                         await ws.send_json({"type": "denied", "why": "bad_offset"})
-                        _audit_ws("play", f"invalid offset={str(off)[:60]}", ok=False)
+                        _audit_ws("play", "invalid offset", ok=False)
                         changed = False
                         continue
                 # no offset = resume from the session's shared position
@@ -2742,7 +2742,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                     s.offset = max(0.0, float(data.get("offset", 0)))
                 except (TypeError, ValueError):
                     await ws.send_json({"type": "denied", "why": "bad_offset"})
-                    _audit_ws("seek", f"invalid offset={str(data.get('offset'))[:60]}", ok=False)
+                    _audit_ws("seek", "invalid offset", ok=False)
                     changed = False
                     continue
                 if s.state == "playing":
