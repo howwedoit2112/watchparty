@@ -46,6 +46,12 @@ same frame.
 - **Persistence + logging** — sessions, queue, positions and history survive restarts
   (`sessions.json`, `history.json`, written atomically). A rotating `logs/watchparty.log`
   records session lifecycle, joins/leaves, denied host actions and exceptions.
+- **Admin console** — `/admin?t=<auth_token>` serves an ops dashboard: live service and
+  Discord health, CPU / RAM / disk / GPU telemetry, active sessions with an end-session
+  control, library scan status + refresh, play history and a log tail. It also includes
+  a **request audit log** of who did what — Discord slash commands attributed to the
+  Discord username, player controls attributed to the viewer nickname, API calls and
+  admin actions — persisted to `logs/requests.jsonl` (never contains tokens).
 
 ![Library drawer open over a browse party, with Recently played and filtered search](docs/screenshot-library.png)
 
@@ -59,6 +65,10 @@ Browser  ──HTTP──▶  FastAPI on :8090
   │                   ├── /api/hls/{sid}/...     HLS playlist + segments (remux/transcode)
   │                   ├── /api/subvtt/{sid}/...  sidecar + embedded subtitles as WebVTT
   │                   ├── /api/history           recently played (no file paths)
+  │                   ├── /admin                 server ops console (auth-gated)
+  │                   ├── /api/admin/overview    service / Discord / system / library metrics
+  │                   ├── /api/admin/sessions    live sessions + end-session control
+  │                   ├── /api/admin/requests    request audit log (who did what)
   │                   └── /ws/{sid}              WebSocket sync + chat + queue + tracks
   │
   └──WebSocket────▶  Sync loop: server holds state / offset / started_wall;
@@ -130,6 +140,8 @@ you want the Discord bot.
 
 Health check: `curl http://127.0.0.1:8090/api/health` → `{"ok": true, ...}`.
 
+Admin console: `http://127.0.0.1:8090/admin?t=<auth_token>` (same auth token as the player).
+
 ### Try it without Discord
 
 Start with `WATCHPARTY_DEV=1` (Windows: `set WATCHPARTY_DEV=1`), then mint a session:
@@ -200,6 +212,7 @@ Secondary interface for quick ops and scripting — viewing needs none of them.
 ```
 watchparty.py        FastAPI app + WebSocket sync + HLS pipeline + discord.py bot
 static/index.html    single-file player UI (no build step)
+static/admin.html    server ops console UI (single file, no build step)
 static/hls.min.js    vendored hls.js
 config.example.json  config template
 run.bat              Windows launcher
@@ -234,6 +247,7 @@ CDP (headless) and are Windows-oriented.
 - `tests/drawer_ui_check.py` — drawer visibility, close paths, phone sheet layout
 - `tests/resume_after_kill_check.py` — encoder kill and frontier resume
 - `tests/pinned_ffmpeg_check.py` — pinned ffmpeg binary and per-segment audio
+- `tests/admin_check.py` — admin console auth, overview data, session controls and audit attribution
 
 ## Security notes
 
@@ -245,6 +259,8 @@ CDP (headless) and are Windows-oriented.
 - Viewer control messages are denied **and dropped** before any handler runs.
 - Interactive API docs (`/docs`, `/redoc`, `/openapi.json`) are disabled.
 - `WATCHPARTY_DEV=1` gates the dev session endpoint, which also requires `auth_token`.
+- `/admin` and every `/api/admin/*` endpoint require `auth_token`; the request audit log
+  stores actor names and client IPs in `logs/requests.jsonl` (no tokens or query secrets).
 - `config.json`, `sessions.json`, `library_cache.json`, `history.json`, `hls/`, logs
   and `.venv/` are git-ignored — never commit them.
 

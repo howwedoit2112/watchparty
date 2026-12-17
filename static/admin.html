@@ -1,0 +1,1028 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0b0d12">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='18' fill='%230b0d12'/%3E%3Cpath d='M35 28 L74 50 L35 72 Z' fill='%235865F2'/%3E%3C/svg%3E">
+<title>WatchParty · Server Console</title>
+<style>
+  :root {
+    --bg: #090b10;
+    --sidebar: #0d1017;
+    --panel: #111624;
+    --panel-2: #151b2c;
+    --border: #1e2638;
+    --border-2: #28324a;
+    --text: #e8ecf5;
+    --dim: #8b95ab;
+    --muted: #5f6a82;
+    --accent: #5865F2;
+    --accent-2: #8b96ff;
+    --accent-soft: rgba(88, 101, 242, .14);
+    --green: #3ba55d;
+    --green-soft: rgba(59, 165, 93, .14);
+    --amber: #f0b232;
+    --amber-soft: rgba(240, 178, 50, .13);
+    --red: #ed4245;
+    --red-soft: rgba(237, 66, 69, .14);
+    --cyan: #56c7e8;
+    --cyan-soft: rgba(86, 199, 232, .13);
+    --purple: #b589ff;
+    --purple-soft: rgba(181, 137, 255, .13);
+    --radius: 12px;
+    --sidebar-w: 236px;
+    --font: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+    --mono: "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--font); font-size: 14px; line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  a { color: inherit; }
+
+  .app { display: flex; min-height: 100vh; }
+
+  /* ---------------------------------------------------------------- sidebar */
+  .sidebar {
+    width: var(--sidebar-w); flex: 0 0 var(--sidebar-w);
+    background: var(--sidebar); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 18px 14px 14px;
+    position: sticky; top: 0; height: 100vh;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; padding: 2px 6px 18px; }
+  .brand-mark {
+    width: 36px; height: 36px; border-radius: 10px; flex: none;
+    background: linear-gradient(145deg, #5865F2, #3d49c9);
+    display: grid; place-items: center;
+    box-shadow: 0 4px 16px rgba(88, 101, 242, .35);
+  }
+  .brand-name { font-size: 15px; font-weight: 700; letter-spacing: -.01em; }
+  .brand-sub { font-size: 11px; color: var(--dim); letter-spacing: .06em; text-transform: uppercase; margin-top: 1px; }
+  .nav { display: flex; flex-direction: column; gap: 3px; }
+  .nav-label { font-size: 10px; text-transform: uppercase; letter-spacing: .1em; color: var(--muted);
+               padding: 10px 10px 6px; font-weight: 700; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    background: transparent; border: 1px solid transparent; border-radius: 9px;
+    padding: 9px 10px; color: var(--dim); cursor: pointer; text-align: left;
+    font-size: 13.5px; font-weight: 500; transition: background .12s, color .12s, border-color .12s;
+  }
+  .nav-item svg { width: 17px; height: 17px; flex: none; opacity: .85; }
+  .nav-item:hover { color: var(--text); background: rgba(255,255,255,.035); }
+  .nav-item.active { color: #fff; background: var(--accent-soft); border-color: rgba(88,101,242,.4); }
+  .nav-item.active svg { opacity: 1; color: var(--accent-2); }
+  .nav-badge {
+    margin-left: auto; min-width: 21px; padding: 1px 7px; border-radius: 999px;
+    background: var(--panel-2); border: 1px solid var(--border-2);
+    font-size: 11px; font-weight: 600; color: var(--dim); text-align: center;
+  }
+  .nav-item.active .nav-badge { background: rgba(88,101,242,.25); border-color: rgba(88,101,242,.5); color: #cfd4ff; }
+
+  .side-foot { margin-top: auto; padding-top: 16px; }
+  .side-discord {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; font-size: 12px;
+  }
+  .side-discord .sd-head { display: flex; align-items: center; gap: 7px; color: var(--dim);
+                           font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; font-weight: 700; }
+  .side-discord .sd-user { margin-top: 6px; font-weight: 600; font-size: 13px; word-break: break-word; }
+  .side-discord .sd-sub { margin-top: 2px; color: var(--dim); font-size: 11.5px; }
+  .side-version { margin-top: 12px; color: var(--muted); font-size: 10.5px; text-align: center; letter-spacing: .04em; }
+
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); display: inline-block; flex: none; }
+  .dot.ok { background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
+  .dot.bad { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+
+  /* ---------------------------------------------------------------- main */
+  .main { flex: 1; min-width: 0; padding: 22px 28px 46px; max-width: 1500px; }
+  .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px;
+            margin-bottom: 20px; flex-wrap: wrap; }
+  .topbar h1 { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -.02em; }
+  .subtitle { color: var(--dim); font-size: 13px; margin-top: 3px; }
+  .top-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .live-pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px;
+               border-radius: 999px; background: var(--panel); border: 1px solid var(--border);
+               font-size: 11.5px; color: var(--dim); }
+  .updated { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: var(--accent); color: #fff; border: 1px solid transparent;
+    padding: 7px 13px; border-radius: 8px; font-weight: 600; font-size: 12.5px;
+    cursor: pointer; text-decoration: none; transition: filter .12s, background .12s;
+  }
+  .btn:hover { filter: brightness(1.1); }
+  .btn:disabled { opacity: .55; cursor: default; filter: none; }
+  .btn.ghost { background: var(--panel); border-color: var(--border); color: var(--text); }
+  .btn.ghost:hover { background: var(--panel-2); filter: none; }
+  .btn.sm { padding: 4px 10px; font-size: 11.5px; border-radius: 7px; }
+  .btn.danger { background: var(--red-soft); border-color: rgba(237,66,69,.4); color: #ff8a8c; }
+  .btn.danger:hover { background: rgba(237,66,69,.24); }
+  .btn.primary { background: var(--accent); }
+  .btn .spin { width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.3);
+               border-top-color: #fff; border-radius: 50%; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .alert { border-radius: 10px; padding: 11px 14px; margin-bottom: 16px; font-size: 13px; border: 1px solid; }
+  .alert.error { background: var(--red-soft); border-color: rgba(237,66,69,.35); color: #ffb3b5; }
+  .alert.info { background: var(--cyan-soft); border-color: rgba(86,199,232,.3); color: #a8e3f4; }
+
+  .view { display: none; }
+  .view.active { display: block; }
+
+  /* ---------------------------------------------------------------- cards */
+  .grid { display: grid; gap: 14px; }
+  .stats { grid-template-columns: repeat(auto-fit, minmax(225px, 1fr)); margin-bottom: 14px; }
+  .sys { grid-template-columns: repeat(auto-fit, minmax(235px, 1fr)); margin-bottom: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 15px 16px; min-width: 0;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 11px; }
+  .card-title { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--dim); }
+  .card-actions { display: flex; gap: 7px; align-items: center; }
+  .stat-card .stat-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .stat-icon {
+    width: 31px; height: 31px; border-radius: 9px; display: grid; place-items: center; flex: none;
+    background: var(--panel-2); border: 1px solid var(--border-2); color: var(--accent-2);
+  }
+  .stat-icon svg { width: 16px; height: 16px; }
+  .stat-value { font-size: 19px; font-weight: 700; letter-spacing: -.02em; margin-top: 10px;
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat-sub { color: var(--dim); font-size: 12px; margin-top: 3px; overflow-wrap: anywhere; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    font-size: 10px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase;
+    border: 1px solid var(--border-2); background: var(--panel-2); color: var(--dim); white-space: nowrap;
+  }
+  .pill.ok { color: #86e0a3; background: var(--green-soft); border-color: rgba(59,165,93,.35); }
+  .pill.warn { color: #f7cd6f; background: var(--amber-soft); border-color: rgba(240,178,50,.35); }
+  .pill.bad { color: #ff9a9c; background: var(--red-soft); border-color: rgba(237,66,69,.35); }
+  .pill.info { color: #a6dff0; background: var(--cyan-soft); border-color: rgba(86,199,232,.32); }
+  .pill.accent { color: #c3c9ff; background: var(--accent-soft); border-color: rgba(88,101,242,.4); }
+  .pill.purple { color: #d6c2ff; background: var(--purple-soft); border-color: rgba(181,137,255,.35); }
+
+  .metric-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .metric-val { font-size: 17px; font-weight: 700; letter-spacing: -.01em; }
+  .metric-sub { color: var(--dim); font-size: 11.5px; overflow-wrap: anywhere; }
+  .bar { height: 6px; border-radius: 999px; background: #0b0f19; border: 1px solid var(--border); overflow: hidden; margin: 7px 0 6px; }
+  .bar > i { display: block; height: 100%; width: 0%; border-radius: 999px;
+             background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .35s ease; }
+  .bar.green > i { background: linear-gradient(90deg, #2f8d4d, #56d07e); }
+  .bar.amber > i { background: linear-gradient(90deg, #c78a1b, #f5c356); }
+  .bar.cyan > i { background: linear-gradient(90deg, #2f8fa8, #6dd8f2); }
+
+  /* ---------------------------------------------------------------- tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+  th {
+    text-align: left; font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em;
+    color: var(--muted); font-weight: 700; padding: 8px 10px; border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  td { padding: 9px 10px; border-bottom: 1px solid rgba(30,38,56,.65); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: rgba(255,255,255,.022); }
+  .mono { font-family: var(--mono); font-size: 11.5px; }
+  .dim { color: var(--dim); }
+  .muted { color: var(--muted); }
+  .nowrap { white-space: nowrap; }
+  .ellipsis { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty-row td { text-align: center; color: var(--dim); padding: 26px 10px; }
+  .name-cell { font-weight: 600; color: var(--text); }
+  .sub-line { color: var(--dim); font-size: 11.5px; margin-top: 1px; }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chip { padding: 2px 7px; border-radius: 999px; background: var(--panel-2);
+          border: 1px solid var(--border); font-size: 11px; color: var(--dim); max-width: 130px;
+          overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .progress-mini { display: flex; align-items: center; gap: 8px; min-width: 150px; }
+  .progress-mini .bar { flex: 1; margin: 0; height: 5px; min-width: 70px; }
+  .progress-mini span { font-size: 11px; color: var(--dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 22px 0 10px; }
+  .section-title h2 { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: -.01em; }
+  .section-title .hint { color: var(--dim); font-size: 12px; }
+
+  /* ---------------------------------------------------------------- toolbar / filters */
+  .toolbar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .field {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 10px; font-size: 12.5px; color: var(--text); min-width: 0;
+  }
+  .field:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  select.field { padding-right: 26px; cursor: pointer; }
+  input.field::placeholder { color: var(--muted); }
+  .search { width: 230px; max-width: 100%; }
+
+  /* ---------------------------------------------------------------- library & logs */
+  .lib-grid { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); margin-bottom: 14px; }
+  .kv { display: flex; flex-direction: column; gap: 2px; }
+  .kv .k { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; font-weight: 700; }
+  .kv .v { font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  .kv .v.mono { font-size: 11.5px; font-weight: 500; }
+  .log-box {
+    margin: 0; background: #06080d; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; font-family: var(--mono); font-size: 11.5px; line-height: 1.6;
+    color: #bdc7dc; max-height: 66vh; overflow: auto; white-space: pre-wrap;
+    overflow-wrap: anywhere; tab-size: 4;
+  }
+  .log-box:empty::before { content: "No log lines yet."; color: var(--muted); }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 50;
+    background: var(--panel-2); border: 1px solid var(--border-2); color: var(--text);
+    padding: 10px 14px; border-radius: 10px; font-size: 12.5px;
+    box-shadow: 0 12px 34px rgba(0,0,0,.45); opacity: 0; transform: translateY(8px);
+    transition: opacity .18s, transform .18s; pointer-events: none; max-width: 360px;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.err { border-color: rgba(237,66,69,.5); color: #ffb3b5; }
+
+  @media (max-width: 900px) {
+    .app { flex-direction: column; }
+    .sidebar {
+      width: 100%; flex: none; height: auto; position: static;
+      border-right: none; border-bottom: 1px solid var(--border);
+      padding: 12px 14px; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px;
+    }
+    .brand { padding: 0 8px 0 2px; }
+    .nav { flex-direction: row; flex-wrap: wrap; gap: 4px; width: 100%; }
+    .nav-label { display: none; }
+    .nav-item { width: auto; padding: 7px 10px; }
+    .side-foot { margin-top: 0; padding-top: 0; margin-left: auto; }
+    .side-discord { display: none; }
+    .side-version { display: none; }
+    .main { padding: 16px 14px 36px; }
+  }
+  @media (max-width: 600px) {
+    .topbar h1 { font-size: 18px; }
+    .search { width: 100%; }
+    .toolbar { width: 100%; }
+    .stat-value { font-size: 17px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none"><path d="M8 5.5v13l11-6.5L8 5.5Z" fill="#fff"/></svg>
+      </div>
+      <div>
+        <div class="brand-name">WatchParty</div>
+        <div class="brand-sub">Server Console</div>
+      </div>
+    </div>
+    <nav class="nav" aria-label="Console sections">
+      <div class="nav-label">Monitor</div>
+      <button class="nav-item active" data-view="overview">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+        Overview
+      </button>
+      <button class="nav-item" data-view="sessions">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2.5" y="6" width="19" height="13" rx="2"/><path d="M10 10.5v4l3.5-2-3.5-2Z" fill="currentColor" stroke="none"/><path d="M7 3.5h10"/></svg>
+        Sessions <span class="nav-badge" id="navSessions">0</span>
+      </button>
+      <button class="nav-item" data-view="requests">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2"/></svg>
+        Requests <span class="nav-badge" id="navRequests">0</span>
+      </button>
+      <div class="nav-label">Server</div>
+      <button class="nav-item" data-view="library">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5v-16Z"/><path d="M4 19a2.5 2.5 0 0 1 2.5-2.5H20"/></svg>
+        Library
+      </button>
+      <button class="nav-item" data-view="logs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+        Logs
+      </button>
+    </nav>
+    <div class="side-foot">
+      <div class="side-discord">
+        <div class="sd-head"><span class="dot" id="sideDiscordDot"></span> Discord bot</div>
+        <div class="sd-user" id="sideDiscordUser">—</div>
+        <div class="sd-sub" id="sideDiscordSub">no status yet</div>
+      </div>
+      <div class="side-version">WatchParty server console</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="viewTitle">Overview</h1>
+        <div class="subtitle" id="viewSubtitle">Loading server status…</div>
+      </div>
+      <div class="top-actions">
+        <span class="live-pill"><span class="dot ok" id="liveDot"></span><span id="liveLabel">Live · 5s</span></span>
+        <span class="updated" id="lastUpdated">—</span>
+        <button class="btn ghost" id="refreshBtn" title="Refresh now">Refresh</button>
+        <a class="btn ghost" id="playerLink" href="/" target="_blank" rel="noopener">Open player ↗</a>
+      </div>
+    </header>
+
+    <div id="authError" class="alert error" style="display:none"></div>
+
+    <!-- ============================================================ OVERVIEW -->
+    <section class="view active" id="view-overview">
+      <div class="grid stats">
+        <div class="card stat-card">
+          <div class="stat-top">
+            <div class="stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 13h4l2-7 4 12 2-5h4"/></svg></div>
+            <span class="pill ok" id="ovServiceBadge">Healthy</span>
+          </div>
+          <div class="stat-value" id="ovServiceValue">—</div>
+          <div class="stat-sub" id="ovServiceSub">—</div>
+        </div>
+        <div class="card stat-card">
+          <div class="stat-top">
+            <div class="stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 12a4 4 0 1 1 4 4H7"/><path d="M16 12a4 4 0 1 0-4 4h5"/></svg></div>
+            <span class="pill" id="ovDiscordBadge">—</span>
+          </div>
+          <div class="stat-value" id="ovDiscordValue">—</div>
+          <div class="stat-sub" id="ovDiscordSub">—</div>
+        </div>
+        <div class="card stat-card">
+          <div class="stat-top">
+            <div class="stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2.5" y="6" width="19" height="13" rx="2"/><path d="M10 10.5v4l3.5-2-3.5-2Z" fill="currentColor" stroke="none"/></svg></div>
+            <span class="pill accent" id="ovSessionsBadge">Parties</span>
+          </div>
+          <div class="stat-value" id="ovSessionsValue">—</div>
+          <div class="stat-sub" id="ovSessionsSub">—</div>
+        </div>
+        <div class="card stat-card">
+          <div class="stat-top">
+            <div class="stat-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5v-16Z"/><path d="M4 19a2.5 2.5 0 0 1 2.5-2.5H20"/></svg></div>
+            <span class="pill" id="ovLibraryBadge">—</span>
+          </div>
+          <div class="stat-value" id="ovLibraryValue">—</div>
+          <div class="stat-sub" id="ovLibrarySub">—</div>
+        </div>
+      </div>
+
+      <div class="grid sys" id="sysGrid">
+        <div class="card">
+          <div class="card-head"><div class="card-title">CPU</div><span class="pill" id="ovCpuPill">—</span></div>
+          <div class="metric-row"><span class="metric-val" id="ovCpuVal">—</span></div>
+          <div class="bar"><i id="ovCpuBar"></i></div>
+          <div class="metric-sub" id="ovCpuSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">Memory</div><span class="pill" id="ovMemPill">—</span></div>
+          <div class="metric-row"><span class="metric-val" id="ovMemVal">—</span></div>
+          <div class="bar"><i id="ovMemBar"></i></div>
+          <div class="metric-sub" id="ovMemSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">Disk · server root</div><span class="pill" id="ovDiskPill">—</span></div>
+          <div class="metric-row"><span class="metric-val" id="ovDiskVal">—</span></div>
+          <div class="bar cyan"><i id="ovDiskBar"></i></div>
+          <div class="metric-sub" id="ovDiskSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">GPU · encoder host</div><span class="pill" id="ovGpuPill">—</span></div>
+          <div class="metric-row"><span class="metric-val" id="ovGpuVal">—</span></div>
+          <div class="bar green"><i id="ovGpuBar"></i></div>
+          <div class="metric-sub" id="ovGpuSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">Encoder</div><span class="pill" id="ovEncPill">Pinned</span></div>
+          <div class="metric-row"><span class="metric-val" id="ovEncVal">—</span></div>
+          <div class="metric-sub" id="ovEncSub">—</div>
+        </div>
+        <div class="card">
+          <div class="card-head"><div class="card-title">HLS cache</div><span class="pill" id="ovHlsPill">Disk</span></div>
+          <div class="metric-row"><span class="metric-val" id="ovHlsVal">—</span></div>
+          <div class="metric-sub" id="ovHlsSub">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Recent history</div>
+          <div class="card-actions"><button class="btn ghost sm" data-goto="library">View all</button></div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Title</th><th>Progress</th><th>Status</th><th>When</th></tr></thead>
+            <tbody id="ovHistoryBody"><tr class="empty-row"><td colspan="4">Loading history…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ SESSIONS -->
+    <section class="view" id="view-sessions">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Active watch parties</div>
+            <div class="sub-line" id="sessionsSub">Live sessions on this server</div>
+          </div>
+          <div class="card-actions">
+            <button class="btn ghost sm" id="sessionsRefresh">Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Session</th><th>State</th><th>Delivery</th><th>Viewers</th><th>Progress</th><th>Queue</th><th>Last activity</th><th></th></tr>
+            </thead>
+            <tbody id="sessionsBody"><tr class="empty-row"><td colspan="8">Loading sessions…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ REQUESTS -->
+    <section class="view" id="view-requests">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Request audit log</div>
+            <div class="sub-line" id="reqSub">Who did what — Discord commands, host controls, hooks and admin actions</div>
+          </div>
+          <div class="card-actions">
+            <div class="toolbar">
+              <select class="field" id="reqFilter" aria-label="Filter source">
+                <option value="">All sources</option>
+                <option value="discord">Discord</option>
+                <option value="web">Web / player</option>
+                <option value="api">API</option>
+                <option value="admin">Admin</option>
+                <option value="server">Server</option>
+              </select>
+              <input class="field search" id="reqSearch" type="search" placeholder="Search who, action, detail…" aria-label="Search requests">
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Who</th><th>Source</th><th>Action</th><th>Detail</th><th>IP</th><th>Result</th></tr></thead>
+            <tbody id="reqBody"><tr class="empty-row"><td colspan="7">Loading requests…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ LIBRARY -->
+    <section class="view" id="view-library">
+      <div class="grid lib-grid">
+        <div class="card"><div class="kv"><span class="k">Movies</span><span class="v" id="libMovies">—</span></div></div>
+        <div class="card"><div class="kv"><span class="k">Shows</span><span class="v" id="libShows">—</span></div></div>
+        <div class="card"><div class="kv"><span class="k">Episodes</span><span class="v" id="libEpisodes">—</span></div></div>
+        <div class="card"><div class="kv"><span class="k">Cache age</span><span class="v" id="libAge">—</span></div></div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Library scan</div>
+            <div class="sub-line" id="libScanSub">—</div>
+          </div>
+          <div class="card-actions">
+            <button class="btn sm" id="libRefreshBtn">Refresh library</button>
+          </div>
+        </div>
+        <div class="grid lib-grid">
+          <div class="kv"><span class="k">State</span><span class="v" id="libState">—</span></div>
+          <div class="kv"><span class="k">Movies dir</span><span class="v mono" id="libMoviesDir">—</span></div>
+          <div class="kv"><span class="k">TV dir</span><span class="v mono" id="libTvDir">—</span></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">Play history</div>
+          <span class="pill">Last 20</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Title</th><th>Progress</th><th>Status</th><th>When</th></tr></thead>
+            <tbody id="libHistoryBody"><tr class="empty-row"><td colspan="4">Loading history…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ LOGS -->
+    <section class="view" id="view-logs">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Server log</div>
+            <div class="sub-line">Tail of logs/watchparty.log</div>
+          </div>
+          <div class="card-actions">
+            <select class="field" id="logLines" aria-label="Lines to tail">
+              <option value="100">100 lines</option>
+              <option value="200" selected>200 lines</option>
+              <option value="500">500 lines</option>
+              <option value="1000">1000 lines</option>
+            </select>
+            <button class="btn ghost sm" id="logRefreshBtn">Refresh</button>
+          </div>
+        </div>
+        <pre class="log-box" id="logBox"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  'use strict';
+  const params = new URLSearchParams(location.search);
+  const TOKEN = params.get('t') || '';
+  const state = {
+    view: 'overview', overview: null, sessions: [], requests: [], history: [],
+    logsText: '', refreshing: false, lastUpdated: null
+  };
+  const VIEW_TITLES = {
+    overview: ['Overview', 'Live server status, system resources, library and encoder health'],
+    sessions: ['Sessions', 'Active watch parties and playback state'],
+    requests: ['Requests', 'Audit log of requests and control actions — who did what'],
+    library: ['Library', 'Media catalogue status, scan controls and play history'],
+    logs: ['Logs', 'Live tail of the WatchParty server log']
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const apiUrl = (path) => path + (path.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(TOKEN);
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let i = -1, v = n;
+    do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
+    return v.toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2) + ' ' + units[i];
+  }
+  function fmtUptime(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600),
+          m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    if (d) return `${d}d ${h}h ${m}m`;
+    if (h) return `${h}h ${m}m`;
+    if (m) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+  function fmtClock(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return h ? `${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`
+             : `${m}:${String(s).padStart(2,'0')}`;
+  }
+  function fmtAge(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    if (sec < 60) return sec + 's ago';
+    if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+    if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
+    return Math.floor(sec / 86400) + 'd ago';
+  }
+  function fmtWhen(ts) {
+    if (!ts) return '—';
+    const d = new Date(Number(ts) * 1000);
+    if (isNaN(d.getTime())) return '—';
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+  function ago(ts) {
+    if (!ts) return '—';
+    return fmtAge((Date.now() / 1000) - Number(ts));
+  }
+  function nowClock() {
+    return new Date().toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+  function pct(used, total) {
+    used = Number(used) || 0; total = Number(total) || 0;
+    if (total <= 0) return 0;
+    return Math.max(0, Math.min(100, (used / total) * 100));
+  }
+  function setBar(id, percent, tone) {
+    const bar = $(id); if (!bar) return;
+    bar.style.width = Math.max(0, Math.min(100, Number(percent) || 0)).toFixed(1) + '%';
+  }
+  function setPill(id, text, tone) {
+    const p = $(id); if (!p) return;
+    p.textContent = text;
+    p.className = 'pill' + (tone ? ' ' + tone : '');
+  }
+  let toastTimer = null;
+  function toast(msg, isErr) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = 'toast'; }, 2600);
+  }
+  function showAuthError(err) {
+    const box = $('authError');
+    let msg = (err && err.message) ? err.message : 'Request failed';
+    if (String(msg).startsWith('403')) {
+      msg = 'Unauthorized. Open this console with your auth token: /admin?t=<auth_token>';
+    }
+    box.textContent = msg;
+    box.style.display = 'block';
+  }
+  function clearAuthError() { $('authError').style.display = 'none'; }
+
+  async function getJSON(path, opts) {
+    const r = await fetch(apiUrl(path), Object.assign({ cache: 'no-store' }, opts || {}));
+    if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+    return r.json();
+  }
+  async function postAction(path) {
+    const r = await fetch(apiUrl(path), { method: 'POST' });
+    if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+    return r.json();
+  }
+
+  /* ---------------------------------------------------------------- nav */
+  function setView(view) {
+    if (!VIEW_TITLES[view]) view = 'overview';
+    state.view = view;
+    document.querySelectorAll('.nav-item').forEach(b => {
+      b.classList.toggle('active', b.dataset.view === view);
+    });
+    document.querySelectorAll('.view').forEach(v => {
+      v.classList.toggle('active', v.id === 'view-' + view);
+    });
+    $('viewTitle').textContent = VIEW_TITLES[view][0];
+    $('viewSubtitle').textContent = VIEW_TITLES[view][1];
+    refreshAll();
+  }
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.addEventListener('click', () => setView(btn.dataset.view));
+  });
+  document.querySelectorAll('[data-goto]').forEach(btn => {
+    btn.addEventListener('click', () => setView(btn.dataset.goto));
+  });
+  window.addEventListener('hashchange', () => {
+    const v = (location.hash || '#overview').slice(1);
+    if (v !== state.view) setView(v);
+  });
+
+  /* ---------------------------------------------------------------- overview */
+  function renderOverview(ov) {
+    const svc = ov.service || {};
+    $('ovServiceValue').textContent = 'Online';
+    $('ovServiceSub').textContent = `up ${fmtUptime(svc.uptime_sec)} · PID ${svc.pid} · Python ${svc.python}`;
+    setPill('ovServiceBadge', 'Healthy', 'ok');
+
+    const d = ov.discord || {};
+    if (!d.enabled) {
+      $('ovDiscordValue').textContent = 'Disabled';
+      $('ovDiscordSub').textContent = 'No bot token configured — web player only';
+      setPill('ovDiscordBadge', 'Off', '');
+      $('sideDiscordUser').textContent = 'Not configured';
+      $('sideDiscordSub').textContent = 'set bot_token in config.json';
+      $('sideDiscordDot').className = 'dot';
+    } else if (d.ready) {
+      $('ovDiscordValue').textContent = d.user || 'Connected';
+      const bits = [d.commands + ' commands', d.guilds + ' guilds'];
+      if (d.latency_ms != null) bits.push(Math.round(d.latency_ms) + ' ms');
+      $('ovDiscordSub').textContent = bits.join(' · ');
+      setPill('ovDiscordBadge', 'Online', 'ok');
+      $('sideDiscordUser').textContent = d.user || 'Connected';
+      $('sideDiscordSub').textContent = `${d.commands} commands · ${d.guilds} guilds`;
+      $('sideDiscordDot').className = 'dot ok';
+    } else {
+      $('ovDiscordValue').textContent = 'Connecting…';
+      $('ovDiscordSub').textContent = 'Bot token set — waiting for gateway';
+      setPill('ovDiscordBadge', 'Starting', 'warn');
+      $('sideDiscordUser').textContent = 'Connecting…';
+      $('sideDiscordSub').textContent = 'waiting for Discord gateway';
+      $('sideDiscordDot').className = 'dot warn';
+    }
+
+    const sess = ov.sessions || {};
+    $('ovSessionsValue').textContent = String(sess.count ?? 0);
+    $('ovSessionsSub').textContent = `${sess.playing ?? 0} playing · ${sess.viewers ?? 0} viewer${(sess.viewers ?? 0) === 1 ? '' : 's'} connected`;
+    $('navSessions').textContent = String(sess.count ?? 0);
+
+    const lib = ov.library || {};
+    $('ovLibraryValue').textContent = `${lib.movies ?? 0} movies · ${lib.shows ?? 0} shows`;
+    const age = lib.age_sec != null ? fmtAge(lib.age_sec) : 'not cached';
+    $('ovLibrarySub').textContent = `${lib.episodes ?? 0} episodes · cache ${age}`;
+    if (lib.refreshing) setPill('ovLibraryBadge', 'Scanning', 'warn');
+    else if (lib.loading) setPill('ovLibraryBadge', 'Loading', 'warn');
+    else setPill('ovLibraryBadge', 'Cached', 'ok');
+
+    const sys = ov.system || {};
+    const cpu = sys.cpu_percent;
+    $('ovCpuVal').textContent = cpu != null ? cpu.toFixed(1) + '%' : '—';
+    setBar('ovCpuBar', cpu != null ? cpu : 0);
+    setPill('ovCpuPill', cpu != null ? 'Live' : 'N/A', cpu != null ? 'info' : '');
+    $('ovCpuSub').textContent = cpu != null ? 'Current utilisation across all cores' : 'Telemetry unavailable on this platform';
+
+    const mem = sys.memory;
+    if (mem && mem.total) {
+      const mp = pct(mem.used, mem.total);
+      $('ovMemVal').textContent = `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}`;
+      setBar('ovMemBar', mp);
+      $('ovMemSub').textContent = `${mp.toFixed(0)}% used · ${fmtBytes(mem.total - mem.used)} free`;
+      setPill('ovMemPill', mp.toFixed(0) + '%', mp >= 90 ? 'bad' : mp >= 75 ? 'warn' : 'ok');
+    } else {
+      $('ovMemVal').textContent = '—';
+      setBar('ovMemBar', 0);
+      $('ovMemSub').textContent = 'Memory telemetry unavailable';
+      setPill('ovMemPill', 'N/A', '');
+    }
+
+    const disk = sys.disk;
+    if (disk && disk.total) {
+      const dp = pct(disk.used, disk.total);
+      $('ovDiskVal').textContent = `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}`;
+      setBar('ovDiskBar', dp);
+      $('ovDiskSub').textContent = `${dp.toFixed(0)}% used · ${fmtBytes(disk.free)} free`;
+      setPill('ovDiskPill', dp.toFixed(0) + '%', dp >= 92 ? 'bad' : dp >= 80 ? 'warn' : 'ok');
+    } else {
+      $('ovDiskVal').textContent = '—';
+      setBar('ovDiskBar', 0);
+      $('ovDiskSub').textContent = 'Disk telemetry unavailable';
+      setPill('ovDiskPill', 'N/A', '');
+    }
+
+    const gpu = sys.gpu;
+    if (gpu) {
+      const gp = gpu.util != null ? gpu.util : 0;
+      $('ovGpuVal').textContent = gpu.util != null ? gpu.util.toFixed(0) + '%' : '—';
+      setBar('ovGpuBar', gp);
+      const bits = [gpu.name || 'GPU'];
+      if (gpu.mem_used_mb != null && gpu.mem_total_mb != null) {
+        bits.push(`${Math.round(gpu.mem_used_mb)} / ${Math.round(gpu.mem_total_mb)} MB VRAM`);
+      }
+      if (gpu.temp_c != null) bits.push(`${gpu.temp_c}°C`);
+      if (gpu.power_w != null) bits.push(`${gpu.power_w} W`);
+      $('ovGpuSub').textContent = bits.join(' · ');
+      setPill('ovGpuPill', gpu.temp_c != null && gpu.temp_c >= 80 ? 'Hot' : 'Live', gpu.temp_c != null && gpu.temp_c >= 80 ? 'warn' : 'info');
+    } else {
+      $('ovGpuVal').textContent = '—';
+      setBar('ovGpuBar', 0);
+      $('ovGpuSub').textContent = 'No NVIDIA telemetry (nvidia-smi not available)';
+      setPill('ovGpuPill', 'N/A', '');
+    }
+
+    const enc = ov.encoder || {};
+    const ff = String(enc.ffmpeg || '');
+    const ffName = ff.split(/[\\/]/).pop() || ff || '—';
+    $('ovEncVal').textContent = `${enc.active ?? 0} active encode${(enc.active ?? 0) === 1 ? '' : 's'}`;
+    $('ovEncSub').textContent = `pinned ${ffName}`;
+    setPill('ovEncPill', 'Pinned', 'accent');
+    $('ovHlsVal').textContent = fmtBytes(sys.hls_bytes);
+    $('ovHlsSub').textContent = 'segments + encode logs on disk';
+    $('navRequests').textContent = String((ov.requests && ov.requests.logged) || 0);
+
+    // Library view header bits
+    $('libMovies').textContent = String(lib.movies ?? 0);
+    $('libShows').textContent = String(lib.shows ?? 0);
+    $('libEpisodes').textContent = String(lib.episodes ?? 0);
+    $('libAge').textContent = lib.age_sec != null ? fmtAge(lib.age_sec) : 'not cached';
+    const libState = lib.refreshing ? 'Scanning library…' : (lib.cached_ts ? 'Cached · last scan ' + fmtWhen(lib.cached_ts) : 'Not loaded');
+    $('libState').textContent = libState;
+    $('libScanSub').textContent = lib.refreshing ? 'A rescan is running in the background' : 'Scans read movies_dir and tv_dir then persist library_cache.json';
+    $('libRefreshBtn').disabled = !!lib.refreshing;
+    $('libRefreshBtn').textContent = lib.refreshing ? 'Scanning…' : 'Refresh library';
+    $('libMoviesDir').textContent = ov.paths ? ov.paths.movies : '—';
+    $('libTvDir').textContent = ov.paths ? ov.paths.tv : '—';
+  }
+
+  function renderHistory(items, tbodyId, limit) {
+    const body = $(tbodyId); if (!body) return;
+    body.replaceChildren();
+    const rows = (items || []).slice(0, limit || items.length);
+    if (!rows.length) {
+      const tr = el('tr', 'empty-row'); const td = el('td', '', 'No play history yet.');
+      td.colSpan = 4; tr.appendChild(td); body.appendChild(tr); return;
+    }
+    rows.forEach(item => {
+      const tr = el('tr');
+      const title = el('td');
+      title.appendChild(el('div', 'name-cell', item.label || item.title || '?'));
+      if (item.show) title.appendChild(el('div', 'sub-line', item.show));
+      tr.appendChild(title);
+      const pcell = el('td');
+      const wrap = el('div', 'progress-mini');
+      const bar = el('div', 'bar'); const fill = el('i');
+      const dur = Number(item.duration) || 0, prog = Number(item.progress) || 0;
+      const p = dur > 0 ? Math.min(100, (prog / dur) * 100) : 0;
+      fill.style.width = p.toFixed(1) + '%'; bar.appendChild(fill); wrap.appendChild(bar);
+      wrap.appendChild(el('span', '', dur > 0 ? Math.round(p) + '%' : '—'));
+      pcell.appendChild(wrap); tr.appendChild(pcell);
+      const scell = el('td');
+      scell.appendChild(el('span', 'pill ' + (item.done ? 'ok' : 'accent'), item.done ? 'Finished' : 'In progress'));
+      tr.appendChild(scell);
+      tr.appendChild(el('td', 'dim nowrap', item.ts ? fmtWhen(item.ts) : '—'));
+      body.appendChild(tr);
+    });
+  }
+
+  /* ---------------------------------------------------------------- sessions */
+  function renderSessions(rows) {
+    const body = $('sessionsBody'); body.replaceChildren();
+    state.sessions = rows || [];
+    $('sessionsSub').textContent = `${state.sessions.length} session${state.sessions.length === 1 ? '' : 's'} on this server · refreshes automatically`;
+    if (!state.sessions.length) {
+      const tr = el('tr', 'empty-row'); const td = el('td', '', 'No active watch parties right now. Start one from Discord with /play or /watch.');
+      td.colSpan = 8; tr.appendChild(td); body.appendChild(tr); return;
+    }
+    state.sessions.forEach(s => {
+      const tr = el('tr');
+      const title = el('td');
+      title.appendChild(el('div', 'name-cell', s.label || s.title || '(no media)'));
+      const sub = [];
+      if (s.shelf) sub.push('shelf: ' + s.shelf);
+      if (s.channel_id) sub.push('channel ' + s.channel_id);
+      if (s.host_user) sub.push('host ' + s.host_user);
+      sub.push('id ' + String(s.id).slice(0, 8));
+      title.appendChild(el('div', 'sub-line', sub.join(' · ')));
+      tr.appendChild(title);
+
+      const stateTone = s.state === 'playing' ? 'ok' : s.state === 'paused' ? 'warn' : s.state === 'ended' ? 'bad' : '';
+      const sc = el('td'); sc.appendChild(el('span', 'pill ' + stateTone, s.state || '—')); tr.appendChild(sc);
+      tr.appendChild(el('td', 'dim', s.delivery || '—'));
+
+      const vc = el('td'); const chips = el('div', 'chip-list');
+      if (s.viewers && s.viewers.length) s.viewers.forEach(n => chips.appendChild(el('span', 'chip', n)));
+      else chips.appendChild(el('span', 'muted', '—'));
+      vc.appendChild(chips); tr.appendChild(vc);
+
+      const pc = el('td'); const wrap = el('div', 'progress-mini');
+      const bar = el('div', 'bar'); const fill = el('i');
+      const p = s.duration > 0 ? pct(s.progress, s.duration) : 0;
+      fill.style.width = p.toFixed(1) + '%'; bar.appendChild(fill); wrap.appendChild(bar);
+      wrap.appendChild(el('span', '', `${fmtClock(s.progress)} / ${s.duration ? fmtClock(s.duration) : '—'}`));
+      pc.appendChild(wrap); tr.appendChild(pc);
+
+      const qc = el('td'); qc.appendChild(el('span', 'pill ' + (s.queue ? 'accent' : ''), String(s.queue || 0))); tr.appendChild(qc);
+      tr.appendChild(el('td', 'dim nowrap', s.last_activity ? ago(s.last_activity) : '—'));
+
+      const ac = el('td', 'nowrap');
+      const btn = el('button', 'btn danger sm', 'End');
+      btn.addEventListener('click', async () => {
+        if (!confirm(`End session "${s.label || s.title || s.id}" for everyone?`)) return;
+        btn.disabled = true;
+        try {
+          await postAction(`/api/admin/session/${encodeURIComponent(s.id)}/end`);
+          toast('Session ended');
+          await refreshAll();
+        } catch (e) { toast('End failed: ' + e.message, true); btn.disabled = false; }
+      });
+      ac.appendChild(btn); tr.appendChild(ac);
+      body.appendChild(tr);
+    });
+  }
+
+  /* ---------------------------------------------------------------- requests */
+  function sourceTone(src) {
+    switch (src) {
+      case 'discord': return 'purple';
+      case 'web': return 'info';
+      case 'api': return 'warn';
+      case 'admin': return 'accent';
+      case 'server': return '';
+      default: return '';
+    }
+  }
+  function renderRequests() {
+    const body = $('reqBody'); body.replaceChildren();
+    const q = ($('reqSearch').value || '').trim().toLowerCase();
+    const src = $('reqFilter').value || '';
+    const rows = state.requests.filter(r => {
+      if (src && r.source !== src) return false;
+      if (!q) return true;
+      return [r.actor, r.action, r.detail, r.source, r.ip].some(v =>
+        String(v || '').toLowerCase().includes(q));
+    });
+    $('reqSub').textContent = `${rows.length} shown of ${state.requests.length} recent entries · newest first`;
+    if (!rows.length) {
+      const tr = el('tr', 'empty-row');
+      const td = el('td', '', state.requests.length ? 'No entries match this filter.' : 'No requests logged yet.');
+      td.colSpan = 7; tr.appendChild(td); body.appendChild(tr); return;
+    }
+    rows.forEach(r => {
+      const tr = el('tr');
+      tr.appendChild(el('td', 'mono dim nowrap', r.time || (r.ts ? fmtWhen(r.ts) : '—')));
+      const ac = el('td'); ac.appendChild(el('span', 'name-cell', r.actor || 'unknown')); tr.appendChild(ac);
+      const sc = el('td'); sc.appendChild(el('span', 'pill ' + sourceTone(r.source), r.source || '—')); tr.appendChild(sc);
+      tr.appendChild(el('td', 'mono', r.action || '—'));
+      const dc = el('td', 'dim ellipsis'); dc.textContent = r.detail || '—'; dc.title = r.detail || ''; tr.appendChild(dc);
+      tr.appendChild(el('td', 'mono muted nowrap', r.ip || '—'));
+      const okc = el('td'); okc.appendChild(el('span', 'pill ' + (r.ok === false ? 'bad' : 'ok'), r.ok === false ? 'Denied' : 'OK')); tr.appendChild(okc);
+      body.appendChild(tr);
+    });
+  }
+  $('reqFilter').addEventListener('change', renderRequests);
+  $('reqSearch').addEventListener('input', renderRequests);
+
+  /* ---------------------------------------------------------------- logs */
+  async function loadLogs() {
+    try {
+      const n = $('logLines').value || '200';
+      const r = await fetch(apiUrl('/api/logs?lines=' + encodeURIComponent(n)), { cache: 'no-store' });
+      if (!r.ok) throw new Error(r.status + ' ' + r.statusText);
+      const text = await r.text();
+      const box = $('logBox');
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.textContent = text || '';
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    } catch (e) { toast('Log load failed: ' + e.message, true); }
+  }
+  $('logRefreshBtn').addEventListener('click', loadLogs);
+  $('logLines').addEventListener('change', loadLogs);
+
+  /* ---------------------------------------------------------------- loaders */
+  async function loadSessions() {
+    const data = await getJSON('/api/admin/sessions');
+    renderSessions(data.sessions || []);
+  }
+  async function loadRequests() {
+    const data = await getJSON('/api/admin/requests?limit=250');
+    state.requests = data.items || [];
+    renderRequests();
+    $('navRequests').textContent = String(data.total || state.requests.length);
+  }
+  async function loadHistory() {
+    const data = await getJSON('/api/admin/history?limit=20');
+    state.history = data.items || [];
+    renderHistory(state.history, 'ovHistoryBody', 5);
+    renderHistory(state.history, 'libHistoryBody', 20);
+  }
+
+  async function refreshAll(manual) {
+    if (state.refreshing) return;
+    state.refreshing = true;
+    const btn = $('refreshBtn');
+    if (manual) {
+      btn.disabled = true;
+      btn.replaceChildren(el('span', 'spin'), document.createTextNode(' Refresh'));
+    }
+    try {
+      if (!TOKEN) {
+        showAuthError(new Error('Missing token — open /admin?t=<auth_token>'));
+        return;
+      }
+      const ov = await getJSON('/api/admin/overview');
+      state.overview = ov;
+      renderOverview(ov);
+      clearAuthError();
+      if (state.view === 'sessions') await loadSessions();
+      if (state.view === 'requests') await loadRequests();
+      if (state.view === 'overview' || state.view === 'library') await loadHistory();
+      if (state.view === 'logs') await loadLogs();
+      state.lastUpdated = new Date();
+      $('lastUpdated').textContent = 'Updated ' + nowClock();
+    } catch (e) {
+      showAuthError(e);
+    } finally {
+      state.refreshing = false;
+      if (manual) { btn.disabled = false; btn.textContent = 'Refresh'; }
+    }
+  }
+
+  $('refreshBtn').addEventListener('click', () => refreshAll(true));
+  $('sessionsRefresh').addEventListener('click', () => refreshAll(true));
+  $('libRefreshBtn').addEventListener('click', async () => {
+    const btn = $('libRefreshBtn');
+    btn.disabled = true;
+    try {
+      const res = await postAction('/api/admin/refresh');
+      toast(res.already_running ? 'Library scan already running' : 'Library refresh started');
+      await refreshAll();
+    } catch (e) { toast('Refresh failed: ' + e.message, true); btn.disabled = false; }
+  });
+
+  // Player link carries the same token so the bare site opens authenticated.
+  $('playerLink').href = '/' + (TOKEN ? '?t=' + encodeURIComponent(TOKEN) : '');
+
+  // Boot
+  const initial = (location.hash || '#overview').slice(1);
+  state.view = VIEW_TITLES[initial] ? initial : 'overview';
+  document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+  document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + state.view));
+  $('viewTitle').textContent = VIEW_TITLES[state.view][0];
+  $('viewSubtitle').textContent = VIEW_TITLES[state.view][1];
+  if (!TOKEN) {
+    showAuthError(new Error('Missing token — open /admin?t=<auth_token>'));
+  } else {
+    refreshAll();
+  }
+  setInterval(() => {
+    if (document.hidden) return;
+    if (state.view !== 'logs') refreshAll(); else loadLogs();
+  }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && TOKEN) refreshAll();
+  });
+})();
+</script>
+</body>
+</html>
