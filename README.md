@@ -37,7 +37,7 @@ same frame.
 - **Library drawer** — `/watch movies` or `/watch shows` opens a browse party: a
   hamburger-toggled drawer with search, show → season → episode drill-down, and
   host-only play. Viewers browse read-only.
-- **Play history** — the last 20 titles played, with progress, shown in a header strip
+- **Play history** — the last 100 titles played, with progress, shown in a header strip
   and inside the library drawer. "Play again" restarts a title for the party.
 - **Party chat + viewer roster** — cookie-backed nicknames, system messages for
   episode changes, "Watching now" chips in the chat panel.

@@ -404,7 +404,7 @@
       <div class="card">
         <div class="card-head">
           <div class="card-title">Recent history</div>
-          <div class="card-actions"><button class="btn ghost sm" data-goto="library">View all</button></div>
+          <div class="card-actions"><button class="btn ghost sm" id="ovHistoryMore" style="display:none">See more</button></div>
         </div>
         <div class="table-wrap">
           <table>
@@ -496,7 +496,10 @@
       <div class="card">
         <div class="card-head">
           <div class="card-title">Play history</div>
-          <span class="pill">Last 20</span>
+          <div class="card-actions">
+            <span class="pill" id="libHistoryCount">Last 100</span>
+            <button class="btn ghost sm" id="libHistoryMore" style="display:none">See more</button>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -539,6 +542,7 @@
   const TOKEN = params.get('t') || '';
   const state = {
     view: 'overview', overview: null, sessions: [], requests: [], history: [],
+    ovHistoryExpanded: false, libHistoryExpanded: false,
     logsText: '', refreshing: false, lastUpdated: null
   };
   const VIEW_TITLES = {
@@ -950,11 +954,35 @@
     renderRequests();
     $('navRequests').textContent = String(data.total || state.requests.length);
   }
+  const OV_HISTORY_INITIAL = 5, LIB_HISTORY_INITIAL = 20;
+
+  function renderOverviewHistory() {
+    const total = state.history.length;
+    renderHistory(state.history, 'ovHistoryBody', state.ovHistoryExpanded ? total : OV_HISTORY_INITIAL);
+    const btn = $('ovHistoryMore');
+    if (btn) {
+      btn.style.display = total > OV_HISTORY_INITIAL ? '' : 'none';
+      btn.textContent = state.ovHistoryExpanded ? 'Show less' : `See more (${total})`;
+    }
+  }
+
+  function renderLibraryHistory() {
+    const total = state.history.length;
+    renderHistory(state.history, 'libHistoryBody', state.libHistoryExpanded ? total : LIB_HISTORY_INITIAL);
+    const btn = $('libHistoryMore');
+    if (btn) {
+      btn.style.display = total > LIB_HISTORY_INITIAL ? '' : 'none';
+      btn.textContent = state.libHistoryExpanded ? 'Show less' : `See more (${total})`;
+    }
+    const pill = $('libHistoryCount');
+    if (pill) pill.textContent = `Last ${Math.min(total, 100)}`;
+  }
+
   async function loadHistory() {
-    const data = await getJSON('/api/admin/history?limit=20');
+    const data = await getJSON('/api/admin/history?limit=100');
     state.history = data.items || [];
-    renderHistory(state.history, 'ovHistoryBody', 5);
-    renderHistory(state.history, 'libHistoryBody', 20);
+    renderOverviewHistory();
+    renderLibraryHistory();
   }
 
   async function refreshAll(manual) {
@@ -990,6 +1018,14 @@
 
   $('refreshBtn').addEventListener('click', () => refreshAll(true));
   $('sessionsRefresh').addEventListener('click', () => refreshAll(true));
+  $('ovHistoryMore').addEventListener('click', () => {
+    state.ovHistoryExpanded = !state.ovHistoryExpanded;
+    renderOverviewHistory();
+  });
+  $('libHistoryMore').addEventListener('click', () => {
+    state.libHistoryExpanded = !state.libHistoryExpanded;
+    renderLibraryHistory();
+  });
   $('libRefreshBtn').addEventListener('click', async () => {
     const btn = $('libRefreshBtn');
     btn.disabled = true;
