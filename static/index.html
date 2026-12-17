@@ -1674,6 +1674,9 @@ function wakeDock(){
 function dockCanHide(){
   if (!session) return false;
   if (session.state !== 'playing' || video.paused || video.ended) return false;
+  // Keep controls up through stalls/buffering and seeks (waiting can fire while
+  // paused is still false, and readyState drops below HAVE_FUTURE_DATA).
+  if (video.waiting || video.seeking || video.readyState < 3) return false;
   if (!overlay.classList.contains('hidden')) return false;
   if (dockEl.matches(':hover') || dockEl.contains(document.activeElement)) return false;
   return true;
