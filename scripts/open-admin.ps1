@@ -23,14 +23,24 @@ try {
         throw "config.json not found at $configPath"
     }
     $cfg = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $auth = [string]$cfg.auth_token
+    if ([string]::IsNullOrWhiteSpace($auth)) {
+        throw "config.json auth_token is empty. Set an auth_token before opening the admin console (an empty token leaves the server open to the LAN)."
+    }
     $port = 8090
     if ($cfg.port) { $port = [int]$cfg.port }
     $bind = '0.0.0.0'
     if ($cfg.bind) { $bind = [string]$cfg.bind }
     # A server bound to one specific local address is not reachable on 127.0.0.1.
     $hostAddr = '127.0.0.1'
-    if ($bind -and $bind -notin @('0.0.0.0', '::', 'localhost')) { $hostAddr = $bind }
-    $healthUrl = "http://${hostAddr}:${port}/api/health"
+    if ($bind -eq '::') {
+        $hostAddr = '::1'
+    } elseif ($bind -and $bind -notin @('0.0.0.0', 'localhost')) {
+        $hostAddr = $bind
+    }
+    $urlHost = $hostAddr
+    if ($hostAddr -match ':' -and $hostAddr -notmatch '^\[') { $urlHost = '[' + $hostAddr + ']' }
+    $healthUrl = "http://${urlHost}:${port}/api/health"
 
     function Test-WatchParty {
         try {
@@ -44,7 +54,7 @@ try {
     if (-not (Test-WatchParty)) {
         $py = Join-Path $root '.venv\Scripts\python.exe'
         if (-not (Test-Path -LiteralPath $py)) {
-            throw "Project venv missing at $py`nCreate it with: py -3.13 -m venv `".venv`" then pip install -r requirements.txt"
+            throw "Project venv missing at $py`nCreate it with: py -3 -m venv `".venv`" then pip install -r requirements.txt"
         }
         # Scrub inherited Python env for the child so another app's PYTHONPATH
         # cannot shadow the project venv, and keep the dev endpoint off.
@@ -78,9 +88,7 @@ try {
         }
     }
 
-    $auth = [string]$cfg.auth_token
-    $url = "http://${hostAddr}:${port}/admin"
-    if ($auth) { $url += '?t=' + [uri]::EscapeDataString($auth) }
+    $url = "http://${urlHost}:${port}/admin?t=" + [uri]::EscapeDataString($auth)
 
     $profileDir = Join-Path $env:LOCALAPPDATA 'WatchPartyConsole\profile'
     New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
