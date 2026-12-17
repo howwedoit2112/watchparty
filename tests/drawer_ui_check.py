@@ -257,6 +257,8 @@ async def main():
     if not out.get("booted_and_host"): fails.append("page never became host")
     if out["desktop"]["bg"] != out["desktop"].get("cardRgb"):
         fails.append("drawer background not opaque card color")
+    if not str(out["desktop"].get("cardRgb", "")).startswith("rgb("):
+        fails.append("--card is not an opaque rgb color")
     if out["desktop"]["strip"] == "none": fails.append("last-played strip hidden")
     if not out["desktop"]["stripText"].startswith("Last played:"): fails.append("strip text wrong")
     if not out["desktop"]["hasClose"]: fails.append("no close button")
