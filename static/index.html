@@ -137,6 +137,16 @@
   #seekBar::-moz-range-progress { height:6px; border-radius:999px; background:linear-gradient(90deg, var(--accent), var(--accent2)); }
   #seekBar::-moz-range-thumb { width:16px; height:16px; border-radius:50%; background:#fff; border:none; }
   #seekBar:disabled { opacity:.35; cursor:default; }
+  #volSlider { -webkit-appearance:none; appearance:none; width:92px; height:22px; background:transparent;
+               cursor:pointer; --p:100%; flex:none; }
+  #volSlider::-webkit-slider-runnable-track { height:4px; border-radius:999px;
+    background:linear-gradient(to right, var(--accent2) 0%, var(--accent) var(--p), rgba(255,255,255,.22) var(--p)); }
+  #volSlider::-webkit-slider-thumb { -webkit-appearance:none; width:12px; height:12px; margin-top:-4px;
+    border-radius:50%; background:#fff; box-shadow:0 1px 5px rgba(0,0,0,.6); border:none; }
+  #volSlider::-moz-range-track { height:4px; border-radius:999px; background:rgba(255,255,255,.22); }
+  #volSlider::-moz-range-progress { height:4px; border-radius:999px; background:linear-gradient(90deg, var(--accent), var(--accent2)); }
+  #volSlider::-moz-range-thumb { width:12px; height:12px; border-radius:50%; background:#fff; border:none; }
+  #volSlider:focus-visible { outline:2px solid var(--accent2); outline-offset:2px; }
   .dock-row { display:flex; align-items:center; gap:8px; }
   .dock-spacer { flex:1; }
   .tbtn { display:inline-flex; align-items:center; justify-content:center; gap:7px;
@@ -448,7 +458,8 @@
           <span class="dock-spacer"></span>
           <button id="resyncBtn" class="tbtn tbtn-secondary" title="Snap to the party clock"><span class="ico" aria-hidden="true">↻</span><span class="tlabel">Re-sync</span></button>
           <button id="pipBtn" class="tbtn tbtn-secondary" style="display:none"><span class="ico" aria-hidden="true">🗔</span><span class="tlabel">PiP</span></button>
-          <button id="muteBtn" class="tbtn tbtn-secondary" aria-label="Mute"><span class="ico" aria-hidden="true">🔊</span></button>
+          <button id="muteBtn" class="tbtn tbtn-secondary" aria-label="Mute" title="Mute"><span class="ico" aria-hidden="true">🔊</span></button>
+          <input id="volSlider" type="range" min="0" max="1" step="0.01" value="1" aria-label="Volume" title="Volume">
           <button id="theaterBtn" class="tbtn tbtn-secondary" title="Theater mode — big player, chat stays visible" aria-pressed="false"><span class="ico" aria-hidden="true">▣</span><span class="tlabel">Theater</span></button>
         </div>
       </div>
@@ -1490,6 +1501,46 @@ const seekBar = document.getElementById('seekBar');
 const timeNow = document.getElementById('timeNow');
 const timeDur = document.getElementById('timeDur');
 const muteBtn = document.getElementById('muteBtn');
+const volSlider = document.getElementById('volSlider');
+const VOL_KEY = 'wp_volume';
+let lastNonZeroVolume = 1;
+function clampVolume(v){ return isFinite(v) ? Math.min(1, Math.max(0, v)) : 1; }
+try {
+  const savedVol = parseFloat(localStorage.getItem(VOL_KEY));
+  if (isFinite(savedVol)) video.volume = clampVolume(savedVol);
+} catch (e) {}
+if (video.volume > 0) lastNonZeroVolume = video.volume;
+function volumeMuted(){ return video.muted || video.volume === 0; }
+function updateVolumeUI(){
+  const muted = volumeMuted();
+  muteBtn.innerHTML = '<span class="ico" aria-hidden="true">' + (muted ? '🔇' : '🔊') + '</span>';
+  muteBtn.setAttribute('aria-label', muted ? 'Unmute' : 'Mute');
+  muteBtn.title = muted ? 'Unmute' : 'Mute';
+  const vol = clampVolume(video.volume);
+  volSlider.value = String(vol);
+  volSlider.style.setProperty('--p', (vol * 100).toFixed(1) + '%');
+  volSlider.setAttribute('aria-valuetext', Math.round(vol * 100) + '%' + (muted ? ' (muted)' : ''));
+}
+function toggleMute(){
+  if (volumeMuted()) {
+    video.muted = false;
+    if (video.volume === 0) video.volume = lastNonZeroVolume > 0 ? lastNonZeroVolume : 1;
+    try { localStorage.setItem(VOL_KEY, String(video.volume)); } catch (e) {}
+  } else {
+    lastNonZeroVolume = video.volume;
+    video.muted = true;
+  }
+  syncTransport();
+}
+function setVolume(v){
+  const vol = clampVolume(v);
+  if (vol > 0) lastNonZeroVolume = vol;
+  video.volume = vol;
+  video.muted = vol === 0;
+  try { localStorage.setItem(VOL_KEY, String(vol)); } catch (e) {}
+  syncTransport();
+}
+updateVolumeUI();
 let seeking = false;
 // Programmatic seeks (seek bar, skip buttons) send their own host seek; this
 // token tells the `seeked` listener to skip its broadcast so a slow/delayed
@@ -1527,8 +1578,7 @@ function syncTransport(){
   timeDur.textContent = fmt(dur);
   playBtn.innerHTML = video.paused ? '▶' : '⏸';
   playBtn.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
-  muteBtn.innerHTML = '<span class="ico" aria-hidden="true">' + (video.muted ? '🔇' : '🔊') + '</span>';
-  muteBtn.setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+  updateVolumeUI();
   playBtn.disabled = !hasMedia;
   seekBar.disabled = !hasMedia || dur <= 0;
   for (const id of ['rwBtn', 'ffBtn']) {
@@ -1553,7 +1603,9 @@ function playPause(){
   syncTransport();
 }
 playBtn.onclick = playPause;
-muteBtn.onclick = () => { video.muted = !video.muted; syncTransport(); };
+muteBtn.onclick = toggleMute;
+volSlider.addEventListener('input', () => setVolume(parseFloat(volSlider.value)));
+volSlider.addEventListener('change', () => setVolume(parseFloat(volSlider.value)));
 seekBar.addEventListener('input', () => {
   seeking = true;
   const dur = mediaDuration();
@@ -2261,7 +2313,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'ArrowRight') { e.preventDefault(); if (amHost) skipBy(30); return; }   // viewers: skip never sticks (drift snaps it) — host-only like the buttons
   if (e.key === 'ArrowLeft')  { e.preventDefault(); if (amHost) skipBy(-10); return; }
   if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleTheater(); return; }
-  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); video.muted = !video.muted; syncTransport(); return; }
+  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); return; }
 });
 
 // Close the socket cleanly on unload so the server pops us from the roster
