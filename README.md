@@ -55,6 +55,8 @@ same frame.
 
 ![Library drawer open over a browse party, with Recently played and filtered search](docs/screenshot-library.png)
 
+![WatchParty server console — live overview with Discord bot status, system resources, library and encoder health](docs/screenshot-admin.png)
+
 ## How it works
 
 ```
