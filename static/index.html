@@ -135,6 +135,10 @@
           background:linear-gradient(to top, rgba(4,6,10,.95) 0%, rgba(4,6,10,.72) 55%, transparent 100%);
           transition:opacity .22s ease, transform .22s ease; }
   .dock.dock-hidden { opacity:0; transform:translateY(10px); pointer-events:none; }
+  /* Keep hidden controls hit-testable so a click aimed at one (with the pointer
+     already parked there) activates it instead of being swallowed by the video;
+     the background strip still passes clicks through to the video. */
+  .dock.dock-hidden button:not(:disabled), .dock.dock-hidden input:not(:disabled) { pointer-events:auto; }
   .seek-row { display:flex; align-items:center; gap:10px; width:100%; }
   .time { font-size:12px; color:#dde3ee; font-variant-numeric:tabular-nums; min-width:40px; text-align:center; }
   #seekBar { flex:1; -webkit-appearance:none; appearance:none; height:22px; background:transparent; cursor:pointer; --p:0%; }
@@ -1717,7 +1721,9 @@ function dockCanHide(){
   // paused is still false, and readyState drops below HAVE_FUTURE_DATA).
   if (video.waiting || video.seeking || video.readyState < 3) return false;
   if (!overlay.classList.contains('hidden')) return false;
-  if (dockEl.matches(':hover') || dockEl.contains(document.activeElement)) return false;
+  // Do NOT pin the dock just because the pointer rests on it or a control keeps
+  // focus after a click: that left the UI permanently over subtitles. Any fresh
+  // pointer/key/touch input wakes it again.
   return true;
 }
 setInterval(() => {
@@ -1731,13 +1737,18 @@ setInterval(() => {
 stage.addEventListener('pointermove', wakeDock);
 stage.addEventListener('pointerdown', wakeDock);
 stage.addEventListener('touchstart', wakeDock, { passive: true });
-dockEl.addEventListener('pointerenter', wakeDock);
-dockEl.addEventListener('pointerleave', wakeDock);
+// Stage pointermove (which bubbles from the dock) already wakes on hover; do
+// not wake on pointerenter/leave because the hide transform fires leave/enter
+// under a stationary pointer and would loop the dock back visible.
 dockEl.addEventListener('focusin', wakeDock);
 dockEl.addEventListener('click', wakeDock);
+dockEl.addEventListener('input', wakeDock);
+dockEl.addEventListener('change', wakeDock);
 document.addEventListener('keydown', (e) => {
   const t = e.target;
-  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  // Range controls (seek/volume) still count as activity; chat/text inputs do not.
+  if (t && t.tagName === 'INPUT' && t.type !== 'range') return;
+  if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
   wakeDock();
 });
 // Click-to-play waits out the double-click window so a double-click (theater)
