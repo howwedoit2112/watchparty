@@ -19,10 +19,13 @@ Resume semantics:
   * /end (or the ws "end" message) closes the session; clients show an ended screen.
 """
 import asyncio
+import collections
 import json
 import logging
 import logging.handlers
 import os
+import platform
+import shutil
 import re
 import secrets
 import subprocess
@@ -116,6 +119,65 @@ def _setup_logging() -> "logging.Logger":
 
 
 log = _setup_logging()
+PROCESS_STARTED = time.time()
+
+# ---------------------------------------------------------------- request audit log
+# Every meaningful request / control action records WHO did WHAT. Stored as JSONL
+# under logs/ (gitignored) and mirrored in a bounded deque for the admin console.
+AUDIT_PATH = LOG_DIR / "requests.jsonl"
+AUDIT_MAX = 500
+AUDIT_LOG: "collections.deque[dict]" = collections.deque(maxlen=AUDIT_MAX)
+_AUDIT_LOCK = threading.Lock()
+
+
+def audit(action: str, actor: str = "system", source: str = "server",
+          detail: str = "", ip: str | None = None, ok: bool = True) -> None:
+    """Record one request/action. Never pass tokens, URLs with ?t= or secrets."""
+    try:
+        now = time.time()
+        entry = {
+            "ts": round(now, 3),
+            "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            "actor": (str(actor) if actor else "unknown")[:80],
+            "source": source,
+            "action": str(action)[:160],
+            "detail": str(detail or "")[:400],
+            "ok": bool(ok),
+        }
+        if ip:
+            entry["ip"] = str(ip)[:64]
+        with _AUDIT_LOCK:
+            AUDIT_LOG.append(entry)
+            try:
+                LOG_DIR.mkdir(parents=True, exist_ok=True)
+                with open(AUDIT_PATH, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                if AUDIT_PATH.stat().st_size > 400_000:
+                    keep = [json.dumps(e, ensure_ascii=False) for e in list(AUDIT_LOG)]
+                    tmp = AUDIT_PATH.with_suffix(".jsonl.tmp")
+                    tmp.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                    os.replace(tmp, AUDIT_PATH)
+            except Exception:
+                log.exception("audit file write failed")
+    except Exception:
+        log.exception("audit failed")
+
+
+def _audit_load() -> None:
+    try:
+        if not AUDIT_PATH.is_file():
+            return
+        rows = AUDIT_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-AUDIT_MAX:]
+        for line in rows:
+            try:
+                entry = json.loads(line)
+                if isinstance(entry, dict):
+                    AUDIT_LOG.append(entry)
+            except Exception:
+                continue
+    except Exception:
+        log.warning("audit log load failed", exc_info=True)
+
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".webm", ".m4v", ".mov", ".wmv", ".ts", ".mpg", ".mpeg"}
 POSTER_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -1616,6 +1678,49 @@ async def audio_guard():
 app = FastAPI(title="WatchParty", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 
+_AUDIT_SKIP_PREFIXES = ("/api/health", "/api/logs", "/api/stream/", "/api/hls/",
+                        "/api/subvtt/", "/api/sub/", "/api/poster/", "/api/admin/",
+                        "/static/")
+
+
+def _request_nick(request: Request) -> str | None:
+    try:
+        raw = request.cookies.get(NICK_COOKIE)
+        return _clean_nick(unquote(raw)) if raw else None
+    except Exception:
+        return None
+
+
+def _audit_query_detail(request: Request) -> str:
+    drop = {"t", "h", "token", "auth"}
+    parts = []
+    for k, v in request.query_params.items():
+        if k.lower() in drop:
+            continue
+        parts.append(f"{k}={str(v)[:80]}")
+        if len(parts) >= 5:
+            break
+    return " ".join(parts)
+
+
+@app.middleware("http")
+async def _audit_http(request: Request, call_next):
+    response = await call_next(request)
+    try:
+        path = request.url.path
+        if path.startswith("/api/") and not path.startswith(_AUDIT_SKIP_PREFIXES):
+            actor = _request_nick(request) or "web"
+            if request.method != "GET" and _is_local_request(request):
+                actor = "local-hook"
+            ip = request.client.host if request.client else None
+            audit(f"{request.method} {path}", actor=actor, source="api",
+                  detail=_audit_query_detail(request), ip=ip,
+                  ok=response.status_code < 400)
+    except Exception:
+        log.exception("http audit failed")
+    return response
+
+
 @app.get("/")
 async def index(t: str | None = None):
     if not _auth_ok(t):
@@ -1668,6 +1773,306 @@ async def api_checkpoint(request: Request):
         raise HTTPException(403, "local only")
     checkpoint_sessions()
     return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- admin console
+_METRIC_CACHE: dict = {}
+_GPU_CACHE: dict = {"ts": 0.0, "data": None}
+
+
+def _cpu_percent() -> float | None:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _FT(ctypes.Structure):
+                _fields_ = [("lo", ctypes.c_ulong), ("hi", ctypes.c_ulong)]
+
+            def sample():
+                i, k, u = _FT(), _FT(), _FT()
+                if not ctypes.windll.kernel32.GetSystemTimes(
+                        ctypes.byref(i), ctypes.byref(k), ctypes.byref(u)):
+                    return None
+                return ((i.hi << 32) | i.lo, (k.hi << 32) | k.lo, (u.hi << 32) | u.lo)
+            a = sample()
+            if a is None:
+                return None
+            prev = _METRIC_CACHE.get("cpu_win")
+            if prev is None:
+                time.sleep(0.05)
+                b = sample()
+                prev, a = a, b
+            _METRIC_CACHE["cpu_win"] = a
+            d_idle = a[0] - prev[0]
+            d_total = (a[1] - prev[1]) + (a[2] - prev[2])
+            if d_total <= 0:
+                return None
+            return round(max(0.0, min(100.0, 100.0 * (1.0 - d_idle / d_total))), 1)
+        if Path("/proc/stat").is_file():
+            def sample_posix():
+                with open("/proc/stat", "r", encoding="utf-8") as f:
+                    vals = [int(x) for x in f.readline().split()[1:9]]
+                idle = (vals[3] + vals[4]) if len(vals) > 4 else vals[3]
+                return idle, sum(vals)
+            a = sample_posix()
+            prev = _METRIC_CACHE.get("cpu_posix")
+            if prev is None:
+                time.sleep(0.05)
+                b = sample_posix()
+                prev, a = a, b
+            _METRIC_CACHE["cpu_posix"] = a
+            di, dt = a[0] - prev[0], a[1] - prev[1]
+            if dt <= 0:
+                return None
+            return round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
+    except Exception:
+        pass
+    return None
+
+
+def _mem_info() -> dict | None:
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = _MS()
+            m.dwLength = ctypes.sizeof(_MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return {"total": int(m.ullTotalPhys), "used": int(m.ullTotalPhys - m.ullAvailPhys)}
+            return None
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            info = {}
+            for line in f:
+                k, v = line.split(":", 1)
+                info[k] = int(v.strip().split()[0]) * 1024
+        total = info.get("MemTotal")
+        avail = info.get("MemAvailable", info.get("MemFree", 0))
+        if total:
+            return {"total": total, "used": max(0, total - avail)}
+    except Exception:
+        pass
+    return None
+
+
+def _gpu_info() -> dict | None:
+    now = time.time()
+    if now - float(_GPU_CACHE.get("ts") or 0) < 3.0:
+        return _GPU_CACHE.get("data")
+    data = None
+    try:
+        exe = shutil.which("nvidia-smi")
+        if not exe and os.name == "nt":
+            cand = Path(r"C:\Windows\System32\nvidia-smi.exe")
+            if cand.is_file():
+                exe = str(cand)
+        if exe:
+            out = subprocess.run(
+                [exe, "--query-gpu=name,utilization.gpu,memory.used,memory.total,"
+                 "temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=3).stdout.strip()
+            if out:
+                parts = [x.strip() for x in out.splitlines()[0].split(",")]
+
+                def num(x):
+                    try:
+                        return float(x)
+                    except Exception:
+                        return None
+                if len(parts) >= 5:
+                    data = {"name": parts[0], "util": num(parts[1]),
+                            "mem_used_mb": num(parts[2]), "mem_total_mb": num(parts[3]),
+                            "temp_c": num(parts[4]), "power_w": num(parts[5]) if len(parts) > 5 else None}
+    except Exception:
+        data = None
+    _GPU_CACHE.update({"ts": now, "data": data})
+    return data
+
+
+def _dir_size(path: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for fn in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fn))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+    return total
+
+
+def _collect_overview() -> dict:
+    now = time.time()
+    with _LIB_LOCK:
+        lib_data = _LIBRARY.get("data")
+        lib_ts = float(_LIBRARY.get("ts") or 0.0)
+    if lib_data is None:
+        lib_data, lib_ts = _load_library_disk()
+        lib_ts = float(lib_ts or 0.0)
+    movies = len(lib_data.get("movies", [])) if lib_data else 0
+    shows_list = lib_data.get("shows", []) if lib_data else []
+    episodes = sum(int(s.get("episodes") or 0) for s in shows_list)
+    try:
+        du = shutil.disk_usage(str(BASE))
+        disk = {"total": du.total, "used": du.used, "free": du.free}
+    except Exception:
+        disk = None
+    ready = False
+    try:
+        ready = bool(bot.is_ready())
+    except Exception:
+        pass
+    discord_info = {
+        "enabled": bool(BOT_TOKEN), "ready": ready,
+        "user": str(bot.user) if getattr(bot, "user", None) else None,
+        "commands": len(bot.tree.get_commands()),
+        "guilds": len(bot.guilds) if ready else 0,
+        "latency_ms": round(bot.latency * 1000, 1) if ready and bot.latency else None,
+    }
+    return {
+        "now": now,
+        "service": {
+            "ok": True, "uptime_sec": round(now - PROCESS_STARTED, 1),
+            "started_at": PROCESS_STARTED, "pid": os.getpid(),
+            "python": platform.python_version(), "platform": platform.system(),
+            "bind": BIND, "port": PORT,
+        },
+        "discord": discord_info,
+        "library": {
+            "movies": movies, "shows": len(shows_list), "episodes": episodes,
+            "cached_ts": lib_ts, "age_sec": round(now - lib_ts, 1) if lib_ts else None,
+            "refreshing": _LIB_REFRESHING.is_set(), "loading": lib_data is None,
+        },
+        "sessions": {
+            "count": len(SESSIONS),
+            "playing": sum(1 for s in SESSIONS.values() if s.state == "playing"),
+            "viewers": sum(s.clients() for s in SESSIONS.values()),
+        },
+        "system": {
+            "cpu_percent": _cpu_percent(), "memory": _mem_info(), "disk": disk,
+            "gpu": _gpu_info(), "hls_bytes": _dir_size(HLS_ROOT),
+        },
+        "encoder": {
+            "ffmpeg": FFMPEG_BIN, "ffprobe": FFPROBE_BIN,
+            "active": sum(1 for s in SESSIONS.values()
+                          if s.delivery != "direct" and s.state == "playing"),
+        },
+        "paths": {"movies": str(MOVIES_DIR), "tv": str(TV_DIR)},
+        "requests": {"logged": len(AUDIT_LOG)},
+    }
+
+
+def _admin_session_row(s: "Session") -> dict:
+    viewers = SESSION_VIEWERS.get(s.id, {})
+    names = [ent.get("nickname") or vid for vid, ent in viewers.items()]
+    if s.item:
+        label = _label(s.item, s.show_title, s.season, s.episode)
+    elif getattr(s, "shelf", None):
+        label = f"Browsing {s.shelf}"
+    else:
+        label = "(no media)"
+    return {
+        "id": s.id, "label": label,
+        "title": s.item.get("title") if s.item else None,
+        "show": s.show_title, "season": s.season, "episode": s.episode,
+        "shelf": getattr(s, "shelf", None),
+        "state": s.state, "delivery": s.delivery,
+        "clients": s.clients(), "viewers": names,
+        "progress": round(s.progress(), 1), "duration": round(s.duration or 0.0, 1),
+        "queue": len(s.queue), "media_gen": getattr(s, "media_gen", 0),
+        "created": s.created, "last_activity": s.last_activity,
+        "channel_id": s.channel_id, "host_user": s.host_user,
+    }
+
+
+def _admin_auth(t: str | None) -> None:
+    if not _auth_ok(t):
+        raise HTTPException(403, "unauthorized")
+
+
+@app.get("/admin")
+async def admin_page(request: Request, t: str | None = None):
+    if not _auth_ok(t):
+        return PlainTextResponse("unauthorized", status_code=403)
+    try:
+        audit("open admin", actor="admin", source="web",
+              ip=(request.client.host if request.client else None))
+    except Exception:
+        pass
+    return FileResponse(str(BASE / "static" / "admin.html"))
+
+
+@app.get("/api/admin/overview")
+async def api_admin_overview(t: str | None = None):
+    _admin_auth(t)
+    return JSONResponse(await asyncio.to_thread(_collect_overview))
+
+
+@app.get("/api/admin/sessions")
+async def api_admin_sessions(t: str | None = None):
+    _admin_auth(t)
+    rows = [_admin_session_row(s) for s in SESSIONS.values()]
+    rows.sort(key=lambda r: r.get("created") or 0, reverse=True)
+    return JSONResponse({"sessions": rows})
+
+
+@app.post("/api/admin/session/{sid}/end")
+async def api_admin_end_session(sid: str, request: Request, t: str | None = None):
+    _admin_auth(t)
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "no such session")
+    label = _label(s.item, s.show_title, s.season, s.episode) if s.item else (s.shelf or s.id)
+    await _end_session(s)
+    audit("end session", actor="admin", source="admin", detail=f"{label} ({sid})",
+          ip=(request.client.host if request.client else None))
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/admin/refresh")
+async def api_admin_refresh(request: Request, t: str | None = None):
+    _admin_auth(t)
+    was = _LIB_REFRESHING.is_set()
+    _refresh_library_offloop()
+    audit("refresh library", actor="admin", source="admin",
+          detail="already running" if was else "started",
+          ip=(request.client.host if request.client else None))
+    return JSONResponse({"ok": True, "already_running": was})
+
+
+@app.post("/api/admin/checkpoint")
+async def api_admin_checkpoint(request: Request, t: str | None = None):
+    _admin_auth(t)
+    checkpoint_sessions()
+    audit("checkpoint sessions", actor="admin", source="admin",
+          ip=(request.client.host if request.client else None))
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/admin/requests")
+async def api_admin_requests(limit: int = 100, t: str | None = None):
+    _admin_auth(t)
+    try:
+        n = max(1, min(int(limit or 100), AUDIT_MAX))
+    except (TypeError, ValueError):
+        n = 100
+    items = list(AUDIT_LOG)[-n:]
+    items.reverse()
+    return JSONResponse({"items": items, "total": len(AUDIT_LOG)})
+
+
+@app.get("/api/admin/history")
+async def api_admin_history(limit: int = 20, t: str | None = None):
+    _admin_auth(t)
+    return JSONResponse({"items": history_payload(limit)})
+
 
 @app.get("/api/sessions")
 async def api_sessions(t: str | None = None):
@@ -2039,6 +2444,7 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     # chat messages already carry the right name even before they type it.
     nick = _nick_from_ws(ws)
     viewer_id = str(uuid.uuid4())[:6]   # stable for this connection's life
+    ws_ip = ws.client.host if ws.client else None
     # Register AFTER hello succeeds: a dead socket that fails the very first
     # write must not leave a ghost entry in the roster (it would never reach
     # the try/finally that cleans entries up).
@@ -2049,6 +2455,8 @@ async def ws_endpoint(ws: WebSocket, sid: str):
     SESSION_WS.setdefault(s.id, set()).add(ws)
     log.info("ws join sid=%s viewer=%s host=%s nick=%r clients=%d",
              s.id, viewer_id, is_host, nick, len(SESSION_WS[s.id]))
+    audit("join session", actor=nick or viewer_id, source="web",
+          detail=f"{s.id[:8]} {'host' if is_host else 'viewer'}", ip=ws_ip)
     asyncio.create_task(broadcast_viewers(s))   # everyone sees who's here now
     chat_times: list[float] = []   # per-connection chat rate limiter
     try:
@@ -2078,8 +2486,25 @@ async def ws_endpoint(ws: WebSocket, sid: str):
                                           "queue_add", "queue_clear", "queue_next", "queue_remove",
                                           "shelf_play"):
                 log.debug("ws deny sid=%s viewer=%s: %s is host-only", s.id, viewer_id, t)
+                audit(f"denied {t}", actor=nick or viewer_id, source="web",
+                      detail=f"{s.id[:8]} host-only", ok=False, ip=ws_ip)
                 await ws.send_json({"type": "denied", "why": "viewer"})
                 continue
+            if t in ("play", "pause", "seek", "track", "queue_add", "queue_clear",
+                     "queue_next", "queue_remove", "shelf_play", "end"):
+                bits = []
+                if t == "seek":
+                    bits.append(f"offset={data.get('offset')}")
+                elif t == "shelf_play":
+                    bits.append(f"{data.get('kind')}: {str(data.get('title'))[:80]}")
+                    if data.get("season") is not None:
+                        bits.append(f"S{data.get('season')}E{data.get('episode')}")
+                elif t == "queue_add":
+                    bits.append(f"{str(data.get('show'))[:80]} S{data.get('season')}")
+                actor_now = ((SESSION_VIEWERS.get(s.id, {}).get(viewer_id) or {}).get("nickname")
+                             or nick or ("host" if _host_now() else viewer_id))
+                audit(t, actor=actor_now, source="web",
+                      detail=f"{s.id[:8]} " + " ".join(bits), ip=ws_ip)
             changed = True
             if t == "track":
                 # Host switches audio track and/or subtitles for EVERYONE.
@@ -2362,6 +2787,13 @@ async def ws_endpoint(ws: WebSocket, sid: str):
         SESSION_WS.get(s.id, set()).discard(ws)
         log.info("ws leave sid=%s viewer=%s (%d left)", s.id, viewer_id,
                  len(SESSION_WS.get(s.id, ())))
+        try:
+            leave_actor = (((SESSION_VIEWERS.get(s.id, {}).get(viewer_id) or {}).get("nickname"))
+                           or nick or viewer_id)
+            audit("leave session", actor=leave_actor, source="web",
+                  detail=s.id[:8], ip=ws_ip)
+        except Exception:
+            pass
         # drop this connection from the viewers roster (only if it's still the
         # registered socket for that id — a reconnect with the same id can't
         # happen, but be defensive)
@@ -2389,11 +2821,38 @@ async def ws_endpoint(ws: WebSocket, sid: str):
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+
+async def _audit_slash_command(interaction: discord.Interaction) -> bool:
+    """Global tree check: record who ran which slash command, then allow it."""
+    try:
+        data = interaction.data if isinstance(interaction.data, dict) else {}
+        name = data.get("name")
+        if name and interaction.type == discord.InteractionType.application_command:
+            opts = []
+            for o in (data.get("options") or []):
+                if isinstance(o, dict):
+                    val = o.get("value", o.get("options"))
+                    opts.append(f"{o.get('name')}={str(val)[:60]}")
+            chan = getattr(interaction.channel, "name", None) or "dm"
+            actor = (getattr(interaction.user, "name", None)
+                     or str(interaction.user))
+            audit(f"discord /{name}", actor=actor, source="discord",
+                  detail=f"#{chan}" + ((" " + " ".join(opts)) if opts else ""))
+    except Exception:
+        pass
+    return True
+
+
+bot.tree.interaction_check = _audit_slash_command
+
+
 @bot.event
 async def on_ready():
     try:
         synced = await bot.tree.sync()
         log.info("logged in as %s — %d commands synced", bot.user, len(synced))
+        audit("bot online", actor=str(bot.user), source="discord",
+              detail=f"{len(synced)} commands synced")
     except Exception as e:
         log.warning("tree sync failed: %s", e, exc_info=True)
 
@@ -2800,6 +3259,9 @@ def _parse_ts(ts: str) -> float | None:
 async def main():
     import uvicorn
     log.info("ffmpeg=%s ffprobe=%s", FFMPEG_BIN, FFPROBE_BIN)
+    _audit_load()
+    audit("server start", actor="system", source="server",
+          detail=f"port {PORT} bind {BIND}")
     load_sessions()
     history_load()
     # Restored binges must keep auto-advancing after a restart.
