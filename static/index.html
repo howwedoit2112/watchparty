@@ -135,6 +135,10 @@
           background:linear-gradient(to top, rgba(4,6,10,.95) 0%, rgba(4,6,10,.72) 55%, transparent 100%);
           transition:opacity .22s ease, transform .22s ease; }
   .dock.dock-hidden { opacity:0; transform:translateY(10px); pointer-events:none; }
+  /* Keep hidden controls hit-testable so a click aimed at one (with the pointer
+     already parked there) activates it instead of being swallowed by the video;
+     the background strip still passes clicks through to the video. */
+  .dock.dock-hidden button, .dock.dock-hidden input { pointer-events:auto; }
   .seek-row { display:flex; align-items:center; gap:10px; width:100%; }
   .time { font-size:12px; color:#dde3ee; font-variant-numeric:tabular-nums; min-width:40px; text-align:center; }
   #seekBar { flex:1; -webkit-appearance:none; appearance:none; height:22px; background:transparent; cursor:pointer; --p:0%; }
