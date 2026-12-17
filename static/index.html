@@ -2411,6 +2411,8 @@ document.addEventListener('keydown', (e) => {
   }
   const tag = (e.target.tagName || '').toUpperCase();
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  // Leave browser/OS combos (Ctrl+F find, Alt+Left back, etc.) alone.
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
   // F/T/M work even when a transport button still has focus (e.g. F right after
   // clicking the Fullscreen button must be able to exit fullscreen).
   if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFullscreen(); return; }
