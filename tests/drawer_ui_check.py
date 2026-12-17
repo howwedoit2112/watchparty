@@ -97,8 +97,13 @@ async def main():
             # ---------- desktop ----------
             out["desktop"] = await cdp.js("""(() => {
               const d = document.getElementById('libDrawer');
+              const probe = document.createElement('span');
+              probe.style.color = getComputedStyle(document.documentElement).getPropertyValue('--card');
+              document.body.appendChild(probe);
+              const cardRgb = getComputedStyle(probe).color; probe.remove();
               return {display:getComputedStyle(d).display,
                       bg:getComputedStyle(d).backgroundColor,
+                      cardRgb,
                       border:getComputedStyle(d).borderRightColor,
                       strip:getComputedStyle(document.getElementById('lastPlayed')).display,
                       stripText:document.getElementById('lpText').textContent,
@@ -250,7 +255,10 @@ async def main():
     print(json.dumps(out, indent=2))
     fails = []
     if not out.get("booted_and_host"): fails.append("page never became host")
-    if out["desktop"]["bg"] != "rgb(20, 24, 36)": fails.append("drawer background not opaque card color")
+    if out["desktop"]["bg"] != out["desktop"].get("cardRgb"):
+        fails.append("drawer background not opaque card color")
+    if not str(out["desktop"].get("cardRgb", "")).startswith("rgb("):
+        fails.append("--card is not an opaque rgb color")
     if out["desktop"]["strip"] == "none": fails.append("last-played strip hidden")
     if not out["desktop"]["stripText"].startswith("Last played:"): fails.append("strip text wrong")
     if not out["desktop"]["hasClose"]: fails.append("no close button")

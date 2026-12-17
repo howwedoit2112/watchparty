@@ -10,112 +10,256 @@
   /* --card and --border were USED by the library drawer but never DECLARED, so
      `background:var(--card)` was an invalid declaration and the panel rendered
      TRANSPARENT (and its borders fell back to currentColor). Both live here now. */
-  :root { --bg:#0b0d12; --panel:#141824; --card:#141824; --border:#232a3a; --accent:#5865F2; --ok:#3ba55d; --warn:#f0b232; --text:#e6e9f0; --dim:#8b93a7; }
-  .lastplay { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--dim);
-              background:var(--panel); border:1px solid var(--border); border-radius:8px;
-              padding:8px 12px; margin-bottom:12px; }
-  .lastplay .lp-txt { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .lastplay .lp-btn { padding:6px 12px !important; font-size:12px !important; flex:none; }
+  :root {
+    --bg:#090b10; --bg2:#0d1018; --panel:#121622; --card:#121622; --panel2:#171c2b;
+    --border:#212a3d; --border2:#2c3750; --accent:#5865F2; --accent2:#7b6cff;
+    --ok:#3ba55d; --warn:#f0b232; --danger:#ff6b6b; --text:#e8ebf2; --dim:#8b93a7;
+    --radius:14px; --shadow:0 18px 50px rgba(0,0,0,.55);
+  }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; min-height:100vh; display:flex; flex-direction:column; align-items:center; }
-  .wrap { width:100%; max-width:1440px; padding:18px; }
-  header { display:flex; align-items:center; gap:14px; margin-bottom:14px; flex-wrap:wrap; }
-  .poster { width:56px; height:80px; object-fit:cover; border-radius:6px; box-shadow:0 4px 18px rgba(0,0,0,.5); }
-  .title { font-size:20px; font-weight:700; }
-  .sub { color:var(--dim); font-size:13px; }
-  .pill { padding:4px 12px; border-radius:999px; font-size:12px; font-weight:600; background:var(--panel); border:1px solid #232a3a; }
-  .pill.playing { color:var(--ok); border-color:var(--ok); }
-  .pill.paused { color:var(--warn); border-color:var(--warn); }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin:0; color:var(--text);
+    background:radial-gradient(1100px 520px at 50% -8%, #141c33 0%, var(--bg) 58%) no-repeat, var(--bg);
+    font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+    min-height:100vh; display:flex; flex-direction:column; align-items:center;
+  }
+  button { font-family:inherit; }
+  .wrap { width:100%; max-width:1500px; padding:16px 18px 30px; }
+  header { display:flex; align-items:center; gap:14px; margin-bottom:12px; flex-wrap:wrap;
+           padding:10px 14px; background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); }
+  .poster { width:44px; height:62px; object-fit:cover; border-radius:8px; box-shadow:0 4px 14px rgba(0,0,0,.5); }
+  .head-meta { min-width:0; }
+  .title { font-size:18px; font-weight:750; letter-spacing:-.01em; line-height:1.25; }
+  .sub { color:var(--dim); font-size:12.5px; margin-top:2px; }
+  .pill { padding:5px 12px; border-radius:999px; font-size:12px; font-weight:650; background:var(--panel2); border:1px solid var(--border2); white-space:nowrap; }
+  .pill.playing { color:var(--ok); border-color:color-mix(in srgb, var(--ok) 55%, transparent); }
+  .pill.paused { color:var(--warn); border-color:color-mix(in srgb, var(--warn) 55%, transparent); }
   .pill.waiting { color:var(--dim); }
   .sync { font-size:12px; color:var(--dim); }
   .sync.ok { color:var(--ok); }
   .sync.fix { color:var(--warn); }
-  .stage { position:relative; width:100%; background:#000; border-radius:10px; overflow:hidden; box-shadow:0 10px 40px rgba(0,0,0,.6); }
-  video { width:100%; display:block; background:#000; max-height:80vh; }
-  .overlay { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px; background:radial-gradient(circle at center, rgba(11,13,18,.55), rgba(11,13,18,.92)); text-align:center; padding:20px; }
-  .overlay.hidden { display:none; }
-  .overlay h2 { margin:0; font-size:26px; }
-  .overlay p { margin:0; color:var(--dim); max-width:520px; line-height:1.5; }
-  .btn { background:var(--accent); color:#fff; border:none; padding:14px 34px; font-size:17px; font-weight:700; border-radius:10px; cursor:pointer; transition:transform .08s, filter .15s; }
-  .btn:hover { filter:brightness(1.1); }
-  .btn:active { transform:scale(.97); }
-  .btn.ghost { background:transparent; border:1px solid #2a3346; color:var(--text); font-size:13px; padding:9px 18px; }
-  .bar { display:flex; align-items:center; gap:16px; margin-top:14px; flex-wrap:wrap; }
-  .bar .btn.ghost { background:var(--panel); }
-  .count { color:var(--dim); font-size:13px; }
+  .count { color:var(--dim); font-size:12px; white-space:nowrap; }
   .count b { color:var(--text); }
-  .err { color:#ff6b6b; font-size:14px; margin-top:10px; display:none; }
-  .hint { color:var(--dim); font-size:12px; margin-top:8px; }
+  .lastplay { display:flex; align-items:center; gap:10px; font-size:13px; color:var(--dim);
+              background:var(--panel); border:1px solid var(--border); border-radius:12px;
+              padding:8px 12px; margin-bottom:12px; }
+  .lastplay .lp-txt { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .lastplay .lp-btn { padding:7px 14px !important; font-size:12.5px !important; flex:none; }
+
+  /* ---- Buttons ---------------------------------------------------------- */
+  .btn { background:linear-gradient(180deg, var(--accent2), var(--accent)); color:#fff; border:none;
+         padding:13px 30px; font-size:16px; font-weight:700; border-radius:12px; cursor:pointer;
+         box-shadow:0 8px 22px rgba(88,101,242,.35);
+         transition:transform .08s, filter .15s, background .15s; }
+  .btn:hover { filter:brightness(1.08); }
+  .btn:active { transform:scale(.97); }
+  .btn.ghost { background:var(--panel2); border:1px solid var(--border2); color:var(--text); font-size:13px;
+               padding:9px 16px; border-radius:10px; box-shadow:none; }
+  .btn.ghost:hover { background:#1e2538; border-color:var(--border2); }
+  .btn:disabled { opacity:.45; cursor:not-allowed; filter:none; box-shadow:none; }
+  .btn:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible, #seekBar:focus-visible {
+    outline:2px solid var(--accent2); outline-offset:2px; }
+
+  /* ---- Main layout: player column + vertical chat sidebar ---------------- */
+  .theater { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:16px; align-items:stretch; width:100%; }
+  .main-col { min-width:0; display:flex; flex-direction:column; gap:12px; }
+
+  /* ---- Banners: now playing / up next ----------------------------------- */
+  .banner { background:linear-gradient(135deg, #1a2138 0%, #121622 62%); border:1px solid var(--border);
+            border-radius:var(--radius); box-shadow:0 8px 26px rgba(0,0,0,.35); overflow:hidden; }
+  .np-banner { display:flex; align-items:center; gap:14px; padding:12px 16px 12px 20px; position:relative; }
+  .np-banner::before { content:''; position:absolute; left:0; top:0; bottom:0; width:4px;
+                       background:linear-gradient(180deg, var(--accent2), var(--accent)); }
+  .np-poster { width:46px; height:64px; object-fit:cover; border-radius:8px; flex:none;
+               box-shadow:0 4px 12px rgba(0,0,0,.5); }
+  .np-info { flex:1; min-width:0; }
+  .np-kicker { font-size:10.5px; font-weight:800; letter-spacing:.1em; text-transform:uppercase; color:var(--accent2); }
+  .np-show { font-size:13px; color:var(--dim); font-weight:600; margin-top:3px; }
+  .np-title { font-size:17px; font-weight:750; line-height:1.3; margin-top:1px; overflow:hidden;
+              text-overflow:ellipsis; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+  .np-side { flex:0 0 240px; display:flex; flex-direction:column; gap:5px; }
+  .np-state { font-size:12px; color:var(--dim); text-align:right; }
+  .rail-bar { height:6px; background:#0a0d15; border-radius:999px; overflow:hidden; }
+  .rail-fill { height:100%; width:0%; border-radius:999px;
+               background:linear-gradient(90deg, var(--accent), var(--accent2)); transition:width .5s linear; }
+  .rail-times { display:flex; justify-content:space-between; color:var(--dim); font-size:11px;
+                font-variant-numeric:tabular-nums; }
+  .upnext-banner { padding:12px 16px 10px; }
+  .banner-head { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px; }
+  .banner-title { font-size:11.5px; font-weight:800; letter-spacing:.09em; text-transform:uppercase; color:var(--dim); }
+  .rail-cnt { color:var(--text); }
+  .rail-actions { display:flex; gap:6px; flex-wrap:wrap; margin-left:auto; }
+  .chip-btn { background:var(--panel2); border:1px solid var(--border2); color:var(--text);
+              border-radius:999px; padding:7px 13px; font-size:12.5px; font-weight:650; cursor:pointer;
+              min-height:36px; transition:background .15s; }
+  .chip-btn:hover { background:#222b40; }
+  .rail-list { display:flex; gap:8px; overflow-x:auto; padding:2px 2px 6px; scrollbar-width:thin; }
+  .rail-item { flex:0 0 auto; display:flex; align-items:center; gap:8px; padding:8px 12px;
+               background:#161c2c; border:1px solid var(--border); border-radius:10px; font-size:13px; max-width:300px; }
+  .rail-item .idx { color:var(--dim); font-size:11px; flex:0 0 auto; }
+  .rail-item .nm2 { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:220px; }
+  .rail-item.next { border-color:var(--accent); background:linear-gradient(135deg, #1b2244, #171d2e); }
+  .rail-item .tag { font-size:10px; color:var(--accent2); font-weight:800; letter-spacing:.06em; }
+  .rail-item .rail-x { background:none; border:none; color:var(--dim); cursor:pointer; font-size:13px;
+                       padding:2px 6px; min-width:28px; min-height:28px; border-radius:6px; }
+  .rail-item .rail-x:hover { color:var(--danger); background:rgba(255,107,107,.08); }
+  .rail-empty { padding:6px 2px; color:var(--dim); font-size:12.5px; line-height:1.45; }
+
+  /* ---- Player stage + integrated transport dock ------------------------- */
+  .stage { position:relative; width:100%; background:#000; border-radius:var(--radius); overflow:hidden;
+           box-shadow:var(--shadow); border:1px solid rgba(255,255,255,.04); }
+  video { width:100%; display:block; background:#000; aspect-ratio:16/9;
+          max-height:calc(100vh - 300px); min-height:200px; object-fit:contain; }
+  .overlay { position:absolute; inset:0; z-index:4; display:flex; flex-direction:column; align-items:center;
+             justify-content:center; gap:14px; text-align:center; padding:20px 20px 120px;
+             background:radial-gradient(circle at center, rgba(9,11,16,.55), rgba(9,11,16,.94)); }
+  .overlay.hidden { display:none; }
+  .overlay h2 { margin:0; font-size:24px; letter-spacing:-.01em; }
+  .overlay p { margin:0; color:var(--dim); max-width:520px; line-height:1.5; font-size:14px; }
+  .join-btn { padding:15px 40px; font-size:18px; border-radius:999px !important; }
   .spinner { width:38px; height:38px; border:4px solid #2a3346; border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; }
   @keyframes spin { to { transform:rotate(360deg); } }
-  @media (prefers-reduced-motion: reduce) { .spinner { animation:none; } .btn { transition:none; } .rail-fill { transition:none; } }
-  /* subtitle cues readable on any footage, consistent across browsers */
+  @media (prefers-reduced-motion: reduce) { .spinner { animation:none; } .btn, .tbtn, .rail-fill { transition:none; } }
   video::cue { background: rgba(0,0,0,.75); }
-  .tracks { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:10px; }
-  .tracks label { color:var(--dim); font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
-  .tracks select { background:var(--panel); color:var(--text); border:1px solid #2a3346; border-radius:8px; padding:7px 10px; font-size:13px; max-width:260px; }
+
+  .dock { position:absolute; left:0; right:0; bottom:0; z-index:6; display:flex; flex-direction:column; gap:6px;
+          padding:30px 14px 10px;
+          background:linear-gradient(to top, rgba(4,6,10,.95) 0%, rgba(4,6,10,.72) 55%, transparent 100%); }
+  .seek-row { display:flex; align-items:center; gap:10px; width:100%; }
+  .time { font-size:12px; color:#dde3ee; font-variant-numeric:tabular-nums; min-width:40px; text-align:center; }
+  #seekBar { flex:1; -webkit-appearance:none; appearance:none; height:22px; background:transparent; cursor:pointer; --p:0%; }
+  #seekBar::-webkit-slider-runnable-track { height:6px; border-radius:999px;
+    background:linear-gradient(to right, var(--accent2) 0%, var(--accent) var(--p), rgba(255,255,255,.22) var(--p)); }
+  #seekBar::-webkit-slider-thumb { -webkit-appearance:none; width:16px; height:16px; margin-top:-5px;
+    border-radius:50%; background:#fff; box-shadow:0 2px 8px rgba(0,0,0,.6); border:none; }
+  #seekBar::-moz-range-track { height:6px; border-radius:999px; background:rgba(255,255,255,.22); }
+  #seekBar::-moz-range-progress { height:6px; border-radius:999px; background:linear-gradient(90deg, var(--accent), var(--accent2)); }
+  #seekBar::-moz-range-thumb { width:16px; height:16px; border-radius:50%; background:#fff; border:none; }
+  #seekBar:disabled { opacity:.35; cursor:default; }
+  .dock-row { display:flex; align-items:center; gap:8px; }
+  .dock-spacer { flex:1; }
+  .tbtn { display:inline-flex; align-items:center; justify-content:center; gap:7px;
+          min-width:46px; min-height:46px; padding:0 14px; border-radius:12px;
+          border:1px solid rgba(255,255,255,.12); background:rgba(20,25,38,.74); color:#fff;
+          font-size:13.5px; font-weight:650; cursor:pointer; white-space:nowrap;
+          -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px);
+          transition:background .15s, transform .08s, border-color .15s; }
+  .tbtn:hover { background:rgba(42,50,74,.88); border-color:rgba(255,255,255,.2); }
+  .tbtn:active { transform:scale(.94); }
+  .tbtn:disabled { opacity:.38; cursor:not-allowed; transform:none; }
+  .tbtn .ico { font-size:16px; line-height:1; }
+  .tbtn.play { width:54px; height:54px; min-width:54px; padding:0; border-radius:50%; border:none;
+               background:linear-gradient(180deg, var(--accent2), var(--accent)); font-size:21px;
+               box-shadow:0 6px 20px rgba(88,101,242,.5); }
+  .tbtn.play:hover { filter:brightness(1.1); background:linear-gradient(180deg, var(--accent2), var(--accent)); }
+  .tbtn-secondary { background:rgba(20,25,38,.6); color:#dfe4ee; }
+
+  /* ---- Tracks row ------------------------------------------------------- */
+  .tracks { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+            background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:8px 12px; }
+  .tracks label { color:var(--dim); font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:.06em; }
+  .tracks select { background:var(--panel2); color:var(--text); border:1px solid var(--border2);
+                   border-radius:10px; padding:9px 12px; font-size:14px; min-height:40px; max-width:280px; }
   .tracks select:disabled { opacity:.5; }
   .tracks select.burn { border-color:var(--warn); color:var(--warn); }
   .trackNote { color:var(--warn); font-size:12px; }
-  /* Chat */
-  .chat-box { width:100%; margin-top:14px; background:var(--panel); border-radius:10px; border:1px solid #232a3a; overflow:hidden; display:flex; flex-direction:column; max-height:320px; }
-  .chat-header { padding:8px 14px; font-size:13px; font-weight:700; color:var(--dim); border-bottom:1px solid #232a3a; background:#111520; display:flex; align-items:center; justify-content:space-between; gap:10px; }
-  .nick-label { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:600; text-transform:none; letter-spacing:0; }
-  .nick-label input { width:130px; background:#0b0d12; color:var(--text); border:1px solid #2a3346; border-radius:6px; padding:4px 9px; font-size:12px; outline:none; }
+  .err { color:var(--danger); font-size:14px; margin-top:2px; display:none; }
+  .hint { color:var(--dim); font-size:12px; padding:0 2px; }
+  .hint-row { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .hint.buffer { color:var(--warn); font-weight:600; }
+
+  /* ---- Chat sidebar (vertical, right of the player) --------------------- */
+  .chat-box { display:flex; flex-direction:column; min-height:360px; height:calc(100vh - 24px);
+              max-height:calc(100vh - 24px); position:sticky; top:12px;
+              background:var(--panel); border:1px solid var(--border); border-radius:var(--radius);
+              overflow:hidden; box-shadow:var(--shadow); }
+  .chat-header { padding:10px 14px; font-size:13px; font-weight:750; color:var(--text);
+                 border-bottom:1px solid var(--border); background:var(--panel2);
+                 display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .nick-label { display:flex; align-items:center; gap:6px; font-size:12px; font-weight:600; color:var(--dim); }
+  .nick-label input { width:112px; background:var(--bg2); color:var(--text); border:1px solid var(--border2);
+                      border-radius:8px; padding:6px 9px; font-size:13px; min-height:36px; outline:none; }
   .nick-label input:focus { border-color:var(--accent); }
-  .nick-set { padding:4px 10px !important; font-size:12px !important; }
-  .chat-messages { flex:1; overflow-y:auto; padding:10px 14px; display:flex; flex-direction:column; gap:6px; min-height:120px; max-height:240px; }
-  .chat-msg { font-size:13px; line-height:1.45; word-break:break-word; }
-  .chat-msg .who { font-weight:700; margin-right:6px; }
-  .chat-msg .when { color:var(--dim); font-size:11px; margin-left:8px; }
-  .chat-input-row { display:flex; gap:8px; padding:10px 14px; border-top:1px solid #232a3a; background:#111520; }
-  .chat-input-row input { flex:1; background:#0b0d12; color:var(--text); border:1px solid #2a3346; border-radius:8px; padding:9px 12px; font-size:14px; outline:none; }
-  .chat-input-row input:focus { border-color:var(--accent); }
-  .chat-send { min-width:70px; }
-  /* Watching-now box: who is in the party right now (named or not) */
-  .watching { padding:8px 14px 6px; border-bottom:1px solid #232a3a; background:#0e1220; }
-  .watching-label { font-size:12px; font-weight:700; color:var(--dim); text-transform:uppercase; letter-spacing:.04em; }
+  .nick-set { padding:6px 12px !important; font-size:12.5px !important; min-height:36px; }
+  .watching { padding:9px 14px 8px; border-bottom:1px solid var(--border); background:#0f131f; }
+  .watching-label { font-size:11px; font-weight:750; color:var(--dim); text-transform:uppercase; letter-spacing:.06em; }
   .watching-label b { color:var(--text); }
   .viewer-chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
   .viewer-chip { display:inline-flex; align-items:center; gap:5px; font-size:12px; font-weight:600;
-                 color:var(--text); background:#1b2133; border:1px solid #2a3346; border-radius:999px;
+                 color:var(--text); background:#1a2030; border:1px solid var(--border2); border-radius:999px;
                  padding:3px 10px; max-width:200px; }
   .viewer-chip .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); flex:0 0 auto; }
-  .viewer-chip.host { border-color:var(--warn); color:var(--warn); }
+  .viewer-chip.host { border-color:color-mix(in srgb, var(--warn) 70%, transparent); color:var(--warn); }
   .viewer-chip.host .dot { background:var(--warn); }
   .viewer-chip.me { background:#232b44; border-color:var(--accent); }
   .viewer-chip .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .viewer-chip .you { color:var(--dim); font-weight:600; }
-  /* Layout: main column (player + chat) with the up-next rail on the right */
-  .cols { display:flex; gap:16px; align-items:flex-start; width:100%; }
-  .main-col { flex:1 1 auto; min-width:0; }
-  .rail { flex:0 0 300px; width:300px; display:flex; flex-direction:column; gap:12px; }
-  @media (max-width: 1000px) { .cols { flex-direction:column; } .rail { width:100%; flex:none; } }
-  .rail-box { background:var(--panel); border:1px solid #232a3a; border-radius:10px; overflow:hidden; }
-  .rail-head { padding:8px 14px; font-size:12px; font-weight:700; color:var(--dim); text-transform:uppercase; letter-spacing:.04em; border-bottom:1px solid #232a3a; background:#111520; }
-  .rail-cnt { color:var(--text); }
-  .rail-now { display:flex; gap:10px; padding:10px 14px 4px; }
-  .rail-poster { width:56px; height:80px; object-fit:cover; border-radius:6px; flex:0 0 auto; }
-  .rail-show { color:var(--dim); font-size:12px; font-weight:600; }
-  .rail-title { font-size:13px; font-weight:700; line-height:1.35; margin-top:2px; word-break:break-word; }
-  .rail-bar { height:5px; background:#0b0d12; border-radius:999px; margin:8px 14px 4px; overflow:hidden; }
-  .rail-fill { height:100%; width:0%; background:var(--accent); transition:width .4s linear; }
-  .rail-times { display:flex; justify-content:space-between; padding:0 14px 8px; color:var(--dim); font-size:11px; }
-  .rail-state { padding:0 14px 10px; font-size:12px; color:var(--dim); }
-  .rail-list { max-height:380px; overflow-y:auto; padding:4px 0; }
-  .rail-item { display:flex; align-items:center; gap:8px; padding:7px 14px; font-size:13px; border-top:1px solid #1b2133; }
-  .rail-item:first-child { border-top:none; }
-  .rail-item .idx { color:var(--dim); font-size:11px; width:20px; flex:0 0 auto; text-align:right; }
-  .rail-item .nm2 { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .rail-item.next { background:#171c2e; }
-  .rail-item .tag { font-size:10px; color:var(--accent); font-weight:700; letter-spacing:.04em; }
-  .rail-item .rail-x { background:none; border:none; color:var(--dim); cursor:pointer; font-size:12px; padding:2px 4px; }
-  .rail-item .rail-x:hover { color:#ff6b6b; }
-  .rail-empty { padding:10px 14px; color:var(--dim); font-size:12px; line-height:1.45; }
-  .rail-actions { display:flex; flex-direction:column; gap:8px; padding:10px 14px; border-top:1px solid #232a3a; background:#111520; }
-  .rail-btn { width:100%; text-align:center; }
+  .chat-messages { flex:1 1 auto; min-height:0; overflow-y:auto; padding:12px 14px;
+                   display:flex; flex-direction:column; gap:8px; overscroll-behavior:contain; }
+  .chat-msg { font-size:13.5px; line-height:1.5; word-break:break-word; }
+  .chat-msg .who { font-weight:750; margin-right:6px; }
+  .chat-msg .when { color:var(--dim); font-size:11px; margin-left:8px; }
   .chat-msg.sys { color:var(--dim); font-style:italic; font-size:12px; text-align:center; }
-  /* Document PiP window: video fills the floating window; cues render with the element */
+  .chat-input-row { display:flex; gap:8px; padding:10px 12px; border-top:1px solid var(--border); background:var(--panel2); }
+  .chat-input-row input { flex:1; min-width:0; background:var(--bg2); color:var(--text); border:1px solid var(--border2);
+                          border-radius:10px; padding:10px 12px; font-size:14px; min-height:42px; outline:none; }
+  .chat-input-row input:focus { border-color:var(--accent); }
+  .chat-send { min-width:64px; min-height:42px; }
+
+  /* ---- Theater mode: big player, chat stays visible on the right -------- */
+  body.theater { display:block; }
+  body.theater .wrap { max-width:none; width:100%; padding:10px; }
+  body.theater header, body.theater .lastplay, body.theater .upnext-banner,
+  body.theater .tracks, body.theater .hint-row, body.theater .np-banner { display:none !important; }
+  body.theater .theater { grid-template-columns:minmax(0,1fr) 340px; gap:12px; }
+  body.theater .main-col { gap:0; }
+  body.theater .stage { border-radius:12px; }
+  body.theater video { height:calc(100vh - 20px); max-height:calc(100vh - 20px); aspect-ratio:auto; }
+  body.theater .chat-box { top:10px; height:calc(100vh - 20px); max-height:calc(100vh - 20px); min-height:0; }
+
+  /* ---- Responsive ------------------------------------------------------- */
+  @media (max-width: 980px) {
+    .theater { grid-template-columns:1fr; gap:14px; }
+    .chat-box { position:static; height:auto; max-height:62vh; min-height:320px; }
+    /* Theater on narrow screens keeps chat reachable beneath the player */
+    body.theater .theater { grid-template-columns:1fr; gap:10px; }
+    body.theater video { height:56vh; max-height:56vh; }
+    body.theater .chat-box { display:flex; position:static; height:34vh; max-height:34vh; min-height:220px; }
+  }
+  @media (max-width: 700px) {
+    .wrap { padding:10px 10px 22px; }
+    header { padding:9px 10px; gap:10px; }
+    .title { font-size:16px; }
+    .np-banner { flex-wrap:wrap; padding:10px 12px 10px 16px; }
+    .np-side { flex:1 0 100%; }
+    .np-state { text-align:left; }
+    .np-title { font-size:15px; }
+    .tbtn { min-height:48px; min-width:44px; padding:0 10px; font-size:14px; }
+    .tbtn.play { width:58px; height:58px; min-width:58px; font-size:22px; }
+    .tbtn .tlabel { display:none; }
+    #ffBtn .tlabel, #rwBtn .tlabel { display:inline; }
+    /* The dock row wraps instead of clipping: hide the spacer so all seven
+       controls stay reachable on narrow phones. */
+    .dock-row { flex-wrap:wrap; justify-content:center; gap:6px; }
+    .dock-spacer { display:none; }
+    .tracks select { font-size:16px; min-height:44px; flex:1 1 120px; max-width:none; }
+    .chat-input-row input, .nick-label input { font-size:16px; }
+    .nick-label input { width:120px; min-height:42px; }
+    .nick-set { min-height:42px; }
+    .chat-send { min-height:44px; }
+    .chip-btn { min-height:40px; font-size:13px; }
+    video { min-height:300px; }
+    .overlay { padding:10px 12px 150px; gap:8px; }
+    .overlay h2 { font-size:17px; }
+    .overlay p { font-size:12px; line-height:1.35; max-width:100%; }
+    .join-btn { padding:11px 22px; font-size:14.5px; }
+    .dock { padding:20px 8px 8px; gap:4px; }
+    .rail-actions { flex-wrap:nowrap; overflow-x:auto; width:100%; margin-left:0; padding-bottom:2px; }
+    .chip-btn { flex:none; white-space:nowrap; }
+  }
+
+  /* ---- Document PiP window: video fills the floating window -------------- */
   .pip-body { display:block; background:#000; }
   .pip-stage { position:relative; width:100vw; height:100vh; }
   .pip-stage video { width:100%; height:100%; object-fit:contain; }
@@ -124,7 +268,8 @@
   .pip-cues span { background:rgba(0,0,0,.75); color:#fff; padding:4px 12px; border-radius:6px;
                    font-weight:600; font-size:clamp(14px, 2.4vw, 22px); line-height:1.35;
                    white-space:pre-wrap; text-align:center; max-width:90%; text-shadow:0 1px 2px #000; }
-  #libBtn { margin-left:8px; padding:8px 14px; font-size:14px; }
+  #pipPlaceholder { display:block; padding:24px; color:var(--dim); font-size:13px; text-align:center; }
+  #libBtn { margin-left:auto; padding:9px 14px; font-size:14px; }
   /* The drawer is a full-height left panel on desktop, but on a phone that panel
      covered the ☰ button that opened it — with no close control anywhere, the
      drawer could not be dismissed at all. It is now a BOTTOM SHEET on narrow
@@ -177,27 +322,27 @@
      and a cut-off title ("Harry Potter and the Chamber of Secre…") is useless
      when several entries share a long prefix. Full name, up to 3 lines. */
   #libList .libRow > span:first-child { flex:1; min-width:0; white-space:normal;
-                    overflow:hidden; text-overflow:clip; overflow-wrap:anywhere;
-                    line-height:1.3; display:-webkit-box; -webkit-line-clamp:3;
-                    -webkit-box-orient:vertical; }
+                   overflow:hidden; text-overflow:clip; overflow-wrap:anywhere;
+                   line-height:1.3; display:-webkit-box; -webkit-line-clamp:3;
+                   -webkit-box-orient:vertical; }
   #libList .libRow:hover { background:var(--accent); }
   #libList .libRow.off { cursor:default; opacity:.55; }
   #libList .libRow.off:hover { background:transparent; }
   #libList button.libPlay { flex:none; font-size:12px; padding:2px 8px; }
   #libList .libHint { color:var(--dim); font-size:12px; padding:6px; }
-  #pipPlaceholder { display:block; padding:24px; color:var(--dim); font-size:13px; text-align:center; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
     <img id="poster" class="poster" alt="" style="display:none">
-    <div>
+    <div class="head-meta">
       <div class="title" id="title">Watch Party</div>
       <div class="sub" id="meta">Loading…</div>
     </div>
     <span id="state" class="pill waiting">⏳ waiting</span>
     <span id="sync" class="sync">sync: —</span>
+    <span class="count"><b id="clients">0</b> watching</span>
     <button id="libBtn" class="btn ghost" style="display:none" aria-label="Open the media library"><span aria-hidden="true">☰</span><span class="lib-btn-label">&nbsp;Library</span></button>
   </header>
 
@@ -207,42 +352,84 @@
     <button id="lpBtn" class="btn ghost lp-btn" style="display:none" title="Start this title again for the party">▶ Play again</button>
   </div>
 
-  <div class="cols">
+  <div class="theater">
   <div class="main-col">
 
-  <div class="stage" id="stage">
-    <video id="video" controls playsinline preload="auto" aria-label="Watch Party video player"></video>
-    <div id="overlay" class="overlay">
-      <h2 id="ovTitle">🎬 Watch Party</h2>
-      <p id="ovMsg">Connecting to the watch party…</p>
-      <div id="spinner" class="spinner" style="display:none"></div>
-      <button id="joinBtn" class="btn" style="display:none">▶ Play together</button>
+    <!-- Now playing banner -->
+    <section class="banner np-banner" id="rail" aria-label="Now playing">
+      <img id="railPoster" class="np-poster" alt="" style="display:none">
+      <div class="np-info">
+        <div class="np-kicker">▶ Now playing</div>
+        <div class="np-show" id="railShow">—</div>
+        <div class="np-title" id="railTitle">—</div>
+      </div>
+      <div class="np-side">
+        <div class="np-state" id="railState"></div>
+        <div class="rail-bar"><div id="railFill" class="rail-fill"></div></div>
+        <div class="rail-times"><span id="railTime">0:00</span><span id="railDur">0:00</span></div>
+      </div>
+    </section>
+
+    <!-- Player stage with the transport dock overlaid at the bottom -->
+    <div class="stage" id="stage">
+      <video id="video" playsinline preload="auto" aria-label="Watch Party video player"></video>
+      <div id="overlay" class="overlay">
+        <h2 id="ovTitle">🎬 Watch Party</h2>
+        <p id="ovMsg">Connecting to the watch party…</p>
+        <div id="spinner" class="spinner" style="display:none"></div>
+        <button id="joinBtn" class="btn join-btn" style="display:none">▶ Play together</button>
+      </div>
+      <div class="dock" id="dock">
+        <div class="seek-row">
+          <span class="time" id="timeNow">0:00</span>
+          <input id="seekBar" type="range" min="0" max="1000" step="1" value="0" aria-label="Seek">
+          <span class="time" id="timeDur">0:00</span>
+        </div>
+        <div class="dock-row">
+          <button id="rwBtn" class="tbtn" aria-label="Skip back 10 seconds"><span class="ico" aria-hidden="true">⏪</span><span class="tlabel">10s</span></button>
+          <button id="playBtn" class="tbtn play" aria-label="Play">▶</button>
+          <button id="ffBtn" class="tbtn" aria-label="Skip forward 30 seconds"><span class="tlabel">30s</span><span class="ico" aria-hidden="true">⏩</span></button>
+          <span class="dock-spacer"></span>
+          <button id="resyncBtn" class="tbtn tbtn-secondary" title="Snap to the party clock"><span class="ico" aria-hidden="true">↻</span><span class="tlabel">Re-sync</span></button>
+          <button id="pipBtn" class="tbtn tbtn-secondary" style="display:none"><span class="ico" aria-hidden="true">🗔</span><span class="tlabel">PiP</span></button>
+          <button id="muteBtn" class="tbtn tbtn-secondary" aria-label="Mute"><span class="ico" aria-hidden="true">🔊</span></button>
+          <button id="theaterBtn" class="tbtn tbtn-secondary" title="Theater mode — big player, chat stays visible" aria-pressed="false"><span class="ico" aria-hidden="true">▣</span><span class="tlabel">Theater</span></button>
+        </div>
+      </div>
     </div>
-  </div>
 
-  <div class="bar">
-    <button id="rwBtn" class="btn ghost">⏪ 10s</button>
-    <button id="ffBtn" class="btn ghost">30s ⏩</button>
-    <button id="fsBtn" class="btn ghost">⛶ Fullscreen</button>
-    <button id="pipBtn" class="btn ghost" style="display:none">🔼 PiP</button>
-    <button id="resyncBtn" class="btn ghost">↻ Re-sync</button>
-    <span class="count"><b id="clients">0</b> watching</span>
-    <span id="bufferState" class="hint"></span>
-  </div>
+    <!-- Tracks live with the controls (above chat): audio is host-only, subs are host-set/overridable -->
+    <div class="tracks" id="tracksBar" style="display:none">
+      <label for="audioSel">🔊 Audio</label>
+      <select id="audioSel" disabled></select>
+      <label for="subSel" id="subLabel">💬 Subtitles</label>
+      <select id="subSel"></select>
+      <span class="trackNote" id="trackNote"></span>
+    </div>
 
-  <!-- Tracks live with the controls (above chat): audio is host-only, subs are host-set/overridable -->
-  <div class="tracks" id="tracksBar" style="display:none">
-    <label for="audioSel">🔊 Audio</label>
-    <select id="audioSel" disabled></select>
-    <label for="subSel" id="subLabel">💬 Subtitles</label>
-    <select id="subSel"></select>
-    <span class="trackNote" id="trackNote"></span>
-  </div>
+    <div class="hint-row">
+      <div class="hint" id="modeHint">Loading…</div>
+      <span class="hint buffer" id="bufferState" aria-live="polite"></span>
+    </div>
 
-  <div class="hint" id="modeHint">Loading…</div>
+    <!-- Up next banner -->
+    <section class="banner upnext-banner" aria-label="Up next">
+      <div class="banner-head">
+        <span class="banner-title">📺 Up next <span class="rail-cnt" id="railCount"></span></span>
+        <div class="rail-actions" id="railActions" style="display:none">
+          <button class="chip-btn" id="addSeasonBtn" style="display:none"></button>
+          <button class="chip-btn" id="skipNextBtn">⏭ Skip to next</button>
+          <button class="chip-btn" id="clearQueueBtn">✕ Clear queue</button>
+        </div>
+      </div>
+      <div class="rail-list" id="railList"><div class="rail-empty">Nothing queued yet.</div></div>
+    </section>
 
-  <!-- Chat -->
-  <div class="chat-box" id="chatBox">
+    <div id="err" class="err"></div>
+  </div><!-- /main-col -->
+
+  <!-- Chat sidebar: vertical, right of the player -->
+  <aside class="chat-box" id="chatBox" aria-label="Party chat">
     <div class="chat-header">
       <span>💬 Party Chat</span>
       <label class="nick-label" for="nickInput">Chatting as
@@ -259,7 +446,8 @@
       <input type="text" id="chatInput" placeholder="Say something…" autocomplete="off" maxlength="200" aria-label="Chat message">
       <button type="submit" class="btn ghost chat-send">Send</button>
     </form>
-  </div>
+  </aside>
+  </div><!-- /theater -->
 
   <div id="libBackdrop" style="display:none"></div>
   <div id="libDrawer" role="dialog" aria-modal="true" aria-label="Media library" style="display:none">
@@ -273,40 +461,10 @@
     <input id="libSearch" type="search" placeholder="Search this shelf…" aria-label="Search library" maxlength="80">
     <div id="libList" role="list"></div>
   </div>
-
-  </div><!-- /main-col -->
-
-  <!-- Up-next rail: now playing + the binge queue (vertical box on the right) -->
-  <aside class="rail" id="rail">
-    <div class="rail-box">
-      <div class="rail-head">▶ Now playing</div>
-      <div class="rail-now">
-        <img id="railPoster" class="rail-poster" alt="" style="display:none">
-        <div style="min-width:0">
-          <div class="rail-show" id="railShow">—</div>
-          <div class="rail-title" id="railTitle">—</div>
-        </div>
-      </div>
-      <div class="rail-bar"><div id="railFill" class="rail-fill"></div></div>
-      <div class="rail-times"><span id="railTime">0:00</span><span id="railDur">0:00</span></div>
-      <div class="rail-state" id="railState"></div>
-    </div>
-    <div class="rail-box">
-      <div class="rail-head">📺 Up next <span class="rail-cnt" id="railCount"></span></div>
-      <div class="rail-list" id="railList"><div class="rail-empty">Nothing queued yet.</div></div>
-      <div class="rail-actions" id="railActions" style="display:none">
-        <button class="btn ghost rail-btn" id="addSeasonBtn" style="display:none"></button>
-        <button class="btn ghost rail-btn" id="skipNextBtn">⏭ Skip to next</button>
-        <button class="btn ghost rail-btn" id="clearQueueBtn">✕ Clear queue</button>
-      </div>
-    </div>
-  </aside>
-  </div><!-- /cols -->
-
-  <div id="err" class="err"></div>
 </div>
 
 <!-- hls.js is Apache-2.0; license served at /static/hls.js.LICENSE.txt -->
+
 <script src="/static/hls.min.js"></script>
 <script>
 const params = new URLSearchParams(location.search);
@@ -1251,24 +1409,130 @@ joinBtn.onclick = () => {
   // viewers' play events are not broadcast (host-only control)
   video.play().catch(()=>{});
 };
-// Fullscreen the whole main column so the controls bar and subtitle picker
-// stay usable inside fullscreen (targeting #stage used to cut them off).
-// iOS Safari has no element.requestFullscreen — fall back to the video's own
-// API so phone viewers get fullscreen too.
-const fsTarget = document.querySelector('.main-col');
-function toggleFullscreen(){
-  const cur = document.fullscreenElement || document.webkitFullscreenElement;
-  if (cur) {
-    if (document.exitFullscreen) document.exitFullscreen().catch(()=>{});
-    else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-    return;
-  }
-  if (fsTarget.requestFullscreen) { fsTarget.requestFullscreen().catch(()=>{}); return; }
-  if (fsTarget.webkitRequestFullscreen) { fsTarget.webkitRequestFullscreen(); return; }
-  if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+// Theater mode replaces fullscreen: the player expands to fill the viewport
+// while the chat stays visible on the right, and the page chrome (header,
+// last-played strip, up-next banner, track pickers) tucks away.
+const theaterBtn = document.getElementById('theaterBtn');
+function toggleTheater(force){
+  const on = force !== undefined ? force : !document.body.classList.contains('theater');
+  document.body.classList.toggle('theater', on);
+  theaterBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  theaterBtn.innerHTML = on
+    ? '<span class="ico" aria-hidden="true">▣</span><span class="tlabel">Exit theater</span>'
+    : '<span class="ico" aria-hidden="true">▣</span><span class="tlabel">Theater</span>';
+  theaterBtn.title = on ? 'Exit theater mode' : 'Theater mode — big player, chat stays visible';
 }
-document.getElementById('fsBtn').onclick = toggleFullscreen;
-video.ondblclick = toggleFullscreen;
+theaterBtn.onclick = () => toggleTheater();
+video.ondblclick = () => {
+  if (videoClickTimer) { clearTimeout(videoClickTimer); videoClickTimer = null; }
+  toggleTheater();
+};
+
+// ---- transport dock (custom controls overlaid on the video) --------------
+const playBtn = document.getElementById('playBtn');
+const seekBar = document.getElementById('seekBar');
+const timeNow = document.getElementById('timeNow');
+const timeDur = document.getElementById('timeDur');
+const muteBtn = document.getElementById('muteBtn');
+let seeking = false;
+// Programmatic seeks (seek bar, skip buttons) send their own host seek; this
+// token tells the `seeked` listener to skip its broadcast so a slow/delayed
+// seeked event cannot echo a duplicate seek into the shared clock.
+let programmaticSeek = 0;
+function markProgrammaticSeek(){
+  const tok = ++programmaticSeek;
+  const clear = () => { if (programmaticSeek === tok) programmaticSeek = 0; };
+  video.addEventListener('seeked', clear, { once: true });
+  setTimeout(clear, 1500);
+}
+
+function mediaDuration(){
+  if (session && session.duration > 0) return session.duration;
+  return (isFinite(video.duration) && video.duration > 0) ? video.duration + base : 0;
+}
+function mediaPosition(){
+  if (video.readyState >= 1 && !isNaN(video.currentTime) && video.currentTime > 0) return base + video.currentTime;
+  if (!session) return 0;
+  return session.state === 'playing' ? expectedAbsolute(session) : (session.offset || 0);
+}
+function syncTransport(){
+  if (!session) return;
+  const hasMedia = !!(session.has_media ?? session.title);
+  const dur = mediaDuration();
+  const pos = seeking
+    ? (parseFloat(seekBar.value) / 1000) * dur
+    : Math.max(0, mediaPosition());
+  if (!seeking && dur > 0) {
+    const pct = Math.max(0, Math.min(100, pos / dur * 100));
+    seekBar.value = String(Math.round(pct * 10));
+    seekBar.style.setProperty('--p', pct.toFixed(2) + '%');
+  }
+  timeNow.textContent = fmt(pos);
+  timeDur.textContent = fmt(dur);
+  playBtn.innerHTML = video.paused ? '▶' : '⏸';
+  playBtn.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+  muteBtn.innerHTML = '<span class="ico" aria-hidden="true">' + (video.muted ? '🔇' : '🔊') + '</span>';
+  muteBtn.setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+  playBtn.disabled = !hasMedia;
+  seekBar.disabled = !hasMedia || dur <= 0;
+  for (const id of ['rwBtn', 'ffBtn']) {
+    const b = document.getElementById(id);
+    b.disabled = !amHost || !hasMedia;
+    b.title = !amHost ? 'Follows the host — viewers cannot skip on their own' : 'Shift the whole party';
+  }
+}
+function playPause(){
+  if (!session) return;
+  const idleBrowse = !!(session.shelf && !(session.has_media ?? session.title));
+  if (idleBrowse) return;
+  if (video.paused) {
+    // waiting/paused overlays route through joinBtn: it broadcasts the shared
+    // resume position for the host and arms local playback for everyone.
+    if (joinBtn.style.display !== 'none') { joinBtn.click(); return; }
+    if (amHost && session.state !== 'playing') send({t:'play', offset: session.offset || 0});
+    video.play().catch(()=>{});
+  } else {
+    video.pause();
+  }
+  syncTransport();
+}
+playBtn.onclick = playPause;
+muteBtn.onclick = () => { video.muted = !video.muted; syncTransport(); };
+seekBar.addEventListener('input', () => {
+  seeking = true;
+  const dur = mediaDuration();
+  const pos = (parseFloat(seekBar.value) / 1000) * dur;
+  if (dur > 0) seekBar.style.setProperty('--p', (pos / dur * 100).toFixed(2) + '%');
+  timeNow.textContent = fmt(pos);
+});
+seekBar.addEventListener('change', () => {
+  seeking = false;
+  if (!session) return;
+  const dur = mediaDuration();
+  if (dur <= 0) return;
+  const target = (parseFloat(seekBar.value) / 1000) * dur;
+  // Move the local element; the host broadcasts the seek to the party
+  // explicitly (viewers stay local and get snapped by the drift loop).
+  markProgrammaticSeek();
+  beginApply();
+  try { video.currentTime = Math.max(0, target - base); } catch(e){}
+  endApply();
+  if (amHost && ws && ws.readyState === 1) send({t:'seek', offset: target});
+  syncTransport();
+});
+video.addEventListener('timeupdate', () => { if (!seeking) syncTransport(); });
+video.addEventListener('play', syncTransport);
+video.addEventListener('pause', syncTransport);
+video.addEventListener('loadedmetadata', syncTransport);
+video.addEventListener('seeked', syncTransport);
+// Click-to-play waits out the double-click window so a double-click (theater)
+// never broadcasts a pause+play pair to the party.
+let videoClickTimer = null;
+video.addEventListener('click', () => {
+  if (!overlay.classList.contains('hidden')) return;
+  if (videoClickTimer) return;
+  videoClickTimer = setTimeout(() => { videoClickTimer = null; playPause(); }, 220);
+});
 
 // Picture-in-picture: keep the show visible while you chat or tab around.
 // Chrome 116+: use DOCUMENT Picture-in-Picture and MOVE the <video> (its
@@ -1363,7 +1627,7 @@ async function openDocPiP(){
   };
   doc.body.className = 'pip-body';
   doc.body.appendChild(pipStage);
-  pipBtn.textContent = '✕ Close PiP';
+  pipBtn.innerHTML = '<span class="ico" aria-hidden="true">✕</span><span class="tlabel">Close PiP</span>';
   pipWin.addEventListener('pagehide', () => {           // window closed: player back home
     clearInterval(pipCueTimer);
     if (pipTrack) pipTrack.removeEventListener('cuechange', pipRender);
@@ -1372,7 +1636,7 @@ async function openDocPiP(){
       else holder.insertBefore(video, holder.firstChild);
     }
     pipWin = null;
-    pipBtn.textContent = '🗔 PiP';
+    pipBtn.innerHTML = '<span class="ico" aria-hidden="true">🗔</span><span class="tlabel">PiP</span>';
   });
 }
 document.getElementById('resyncBtn').onclick = () => {
@@ -1392,6 +1656,7 @@ function skipBy(delta){
   const from = session.state === 'playing' ? expectedAbsolute(session) : session.offset;
   const cap = session.duration > 0 ? session.duration : Infinity;
   const target = Math.max(0, Math.min(from + delta, cap));
+  markProgrammaticSeek();
   beginApply();
   try { video.currentTime = Math.max(0, target - base); } catch(e){}
   endApply();
@@ -1403,11 +1668,8 @@ document.getElementById('ffBtn').onclick = () => skipBy(30);
 // the drift loop within one tick, so showing it enabled was a lie. Disabled
 // with an explanatory tooltip until hosting is claimed.
 function applyHostUI(){
-  for (const id of ['rwBtn', 'ffBtn']) {
-    const b = document.getElementById(id);
-    b.disabled = !amHost;
-    b.title = amHost ? 'Shift the whole party' : 'Follows the host \u2014 viewers cannot skip on their own';
-  }
+  // Skip buttons are host-only AND require loaded media (see syncTransport).
+  syncTransport();
   // A host/viewer flip re-gates the drawer's Play buttons: renderLibList
   // rebuilds every row against the current amHost (no extra wiring needed).
   renderLibList(libSearch ? libSearch.value : '');
@@ -1599,7 +1861,12 @@ function gesturesMuted(){ return !!(session && session.gestureMuted); }
 video.addEventListener('loadedmetadata', () => send({t:'duration', duration: video.duration + base}));
 video.addEventListener('play', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'play', offset: base + video.currentTime}); });
 video.addEventListener('pause', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'pause'}); });
-video.addEventListener('seeked', () => { if (amHost && !suppressed() && !gesturesMuted()) send({t:'seek', offset: base + video.currentTime}); });
+video.addEventListener('seeked', () => {
+  syncTransport();
+  // A programmatic seek already broadcast itself — never echo it.
+  if (programmaticSeek) return;
+  if (amHost && !suppressed() && !gesturesMuted()) send({t:'seek', offset: base + video.currentTime});
+});
 
 // MEDIA AUTO-RETRY: a <video> element that fired `error` (server restarted
 // mid-stream, a dropped range request, a tunnel hiccup) stays dead forever on
@@ -1822,6 +2089,7 @@ function railTick(){
   if (fill) fill.style.width = dur > 0 ? Math.min(100, Math.max(0, pos / dur * 100)) + '%' : '0%';
   const t = document.getElementById('railTime');
   if (t) t.textContent = fmt(Math.max(0, pos));
+  syncTransport();
 }
 
 function timeStr(ts){
@@ -1911,6 +2179,9 @@ document.addEventListener('keydown', (e) => {
   // Esc must work while focus is inside the drawer's search box, so this runs
   // BEFORE the input/select/button early-return below.
   if (e.key === 'Escape' && libOpen) { e.preventDefault(); toggleLib(false); return; }
+  if (e.key === 'Escape' && document.body.classList.contains('theater')) {
+    e.preventDefault(); toggleTheater(false); return;
+  }
   if (libOpen && e.key === 'Tab') {
     const focusables = [...libDrawer.querySelectorAll(
         'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
@@ -1933,8 +2204,8 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'ArrowRight') { e.preventDefault(); if (amHost) skipBy(30); return; }   // viewers: skip never sticks (drift snaps it) — host-only like the buttons
   if (e.key === 'ArrowLeft')  { e.preventDefault(); if (amHost) skipBy(-10); return; }
-  if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleFullscreen(); return; }
-  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); video.muted = !video.muted; return; }
+  if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleTheater(); return; }
+  if (e.key === 'm' || e.key === 'M') { e.preventDefault(); video.muted = !video.muted; syncTransport(); return; }
 });
 
 // Close the socket cleanly on unload so the server pops us from the roster
