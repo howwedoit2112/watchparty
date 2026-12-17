@@ -3054,9 +3054,14 @@ async def end(interaction: discord.Interaction):
     if not s:
         await interaction.response.send_message("No active watch party in this channel.", ephemeral=True)
         return
-    label = s.item["title"]
-    if s.show_title:
-        label = f"{s.show_title} — S{s.season:02d}E{s.episode:02d}"
+    if s.item:
+        label = s.item["title"]
+        if s.show_title:
+            label = f"{s.show_title} — S{s.season:02d}E{s.episode:02d}"
+    elif getattr(s, "shelf", None):
+        label = f"{s.shelf.title()} browse"
+    else:
+        label = "Watch party"
     await _end_session(s)
     await interaction.response.send_message(f"🏁 **{label}** watch party ended. Everyone's player will close out.")
 
@@ -3263,9 +3268,12 @@ async def status(interaction: discord.Interaction):
         extra += f"\n📺 up next: {len(s.queue)} episode(s) queued"
         if nxt.get("episode"):
             extra += f" (S{int(nxt['season']):02d}E{int(nxt['episode']):02d})"
-    await interaction.response.send_message(
-        f"{state_icon} **{s.item['title']}**{mode} — {_fmt_ts(s.progress())} / {_fmt_ts(s.duration)} · {s.clients()} watching · end with /end{extra}"
-    )
+    if s.item:
+        head = f"{state_icon} **{s.item['title']}**{mode} — {_fmt_ts(s.progress())} / {_fmt_ts(s.duration)} · {s.clients()} watching · end with /end"
+    else:
+        what = f"Browsing the {s.shelf} library" if getattr(s, "shelf", None) else "No media yet"
+        head = f"{state_icon} **{what}** — {s.clients()} watching · end with /end"
+    await interaction.response.send_message(head + extra)
 
 @bot.tree.command(name="library", description="Browse the media library")
 @app_commands.describe(kind="movies or shows", query="Search term (optional)")
