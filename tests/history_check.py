@@ -133,7 +133,7 @@ async def main():
             blob = json.load(open(f, encoding="utf-8"))
             chk("disk file is atomic-shaped", isinstance(blob, dict) and "items" in blob)
             chk("disk file has no .tmp twin", not os.path.exists(f + ".tmp"))
-    chk("history capped at 20", len(hist) <= 20, f"{len(hist)} rows")
+    chk("history capped at 100", len(hist) <= 100, f"{len(hist)} rows")
     print(json.dumps(out, indent=2))
     print(f"\n=== PLAY HISTORY: {'ALL PASS' if not F else str(F) + ' FAIL'} ({P} checks) ===")
     return F

@@ -772,7 +772,7 @@ def load_sessions():
 # refreshed with the position when the media ends, the session dies, or the host
 # pauses — never on a tick, or the file would be rewritten every second.
 HISTORY_PATH = BASE / "history.json"
-HISTORY_MAX = 20
+HISTORY_MAX = 100
 HISTORY: list[dict] = []
 
 
@@ -2085,7 +2085,7 @@ async def api_admin_requests(limit: int = 100, t: str | None = None):
 
 
 @app.get("/api/admin/history")
-async def api_admin_history(limit: int = 20, t: str | None = None):
+async def api_admin_history(limit: int = HISTORY_MAX, t: str | None = None):
     _admin_auth(t)
     return JSONResponse({"items": history_payload(limit)})
 
